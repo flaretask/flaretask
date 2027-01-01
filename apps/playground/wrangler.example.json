@@ -1,0 +1,16 @@
+{
+  "name": "my-flaretask-playground",
+  "main": "./worker.mjs",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": false,
+  "preview_urls": false,
+  "vars": {
+    "PUBLIC_RUNS": "disabled",
+    "SITE_ORIGIN": "https://example.org",
+    "RELEASE_ID": "replace-with-the-reviewed-release"
+  },
+  "services": [{ "binding": "TASKS", "service": "my-isolated-control-plane" }],
+  "durable_objects": { "bindings": [{ "name": "PLAYGROUND", "class_name": "Playground" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Playground"] }],
+  "ratelimits": [{ "name": "EDGE_LIMIT", "namespace_id": "123456789", "simple": { "limit": 90, "period": 60 } }]
+}
