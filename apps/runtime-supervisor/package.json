@@ -1,0 +1,45 @@
+{
+  "name": "@flaretask/runtime-supervisor",
+  "version": "0.2.0",
+  "homepage": "https://flaretask.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flaretask/flaretask.git",
+    "directory": "apps/runtime-supervisor"
+  },
+  "bugs": {
+    "url": "https://github.com/flaretask/flaretask/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./child-executor": {
+      "types": "./dist/child-executor.d.ts",
+      "default": "./dist/child-executor.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "node ../../scripts/prepare-package.mjs"
+  },
+  "dependencies": {
+    "@flaretask/protocol": "0.2.0"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

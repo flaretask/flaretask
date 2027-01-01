@@ -1,0 +1,94 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flaretask-control-plane",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "ENVIRONMENT": "production",
+    "DEFAULT_SLEEP_AFTER_SEC": "60",
+    "MANAGED_CONTAINER_ROUTE": "durable_object",
+    "MANAGED_MAX_INSTANCES": "24",
+    "MAX_ALARM_BATCH_SIZE": "150",
+    "HOT_RETENTION_DAYS": "7"
+  },
+  "d1_databases": [
+    {
+      "binding": "CATALOG_DB",
+      "database_name": "flaretask-catalog",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACTS_BUCKET",
+      "bucket_name": "flaretask-artifacts"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "EVENTS_QUEUE",
+        "queue": "flaretask-events"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "flaretask-events",
+        "max_batch_size": 50,
+        "max_batch_timeout": 5,
+        "max_retries": 5
+      }
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SCHEDULER_DO",
+        "class_name": "SchedulerDO"
+      },
+      {
+        "name": "POOL_DO",
+        "class_name": "PoolDO"
+      },
+      {
+        "name": "INSTANCE_DO",
+        "class_name": "InstanceDO"
+      },
+      {
+        "name": "MANAGED_INSTANCE_DO",
+        "class_name": "ManagedInstanceDO"
+      },
+      {
+        "name": "MANAGED_CAPACITY_DO",
+        "class_name": "ManagedCapacityDO"
+      }
+    ]
+  },
+  // Platform maintains ONLY a tiny fixed set of base runtime images (< 5 GB total).
+  // Customer releases NEVER redeploy this Worker; they only add immutable R2 bundles.
+  // Uncomment `containers` block when deploying to Cloudflare Containers-enabled account:
+  // "containers": [
+  //   {
+  //     "name": "flaretask-managed-v2",
+  //     "class_name": "ManagedInstanceDO",
+  //     "scheduling_policy": "durable_object",
+  //     "images": {
+  //       "node22_slim": {
+  //         "dockerfile": "../runtime-supervisor/Dockerfile.managed-node22"
+  //       }
+  //     }
+  //   }
+  // ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SchedulerDO", "PoolDO", "InstanceDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ManagedInstanceDO", "ManagedCapacityDO"]
+    }
+  ]
+}
