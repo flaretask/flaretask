@@ -1,6 +1,6 @@
 {
   "name": "@flaretask/cli",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -24,12 +24,12 @@
     "prepack": "node ../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@flaretask/protocol": "0.2.0",
-    "@flaretask/sdk": "0.2.0",
+    "@flaretask/protocol": "0.2.1",
+    "@flaretask/sdk": "0.2.1",
     "esbuild": "^0.28.2",
     "tsx": "^4.19.2",
-    "@flaretask/agent": "0.2.0",
-    "create-flaretask": "0.2.0"
+    "@flaretask/agent": "0.2.1",
+    "create-flaretask": "0.2.1"
   },
   "license": "MIT",
   "engines": {

@@ -5,6 +5,23 @@ permissions:
 env:
   WRANGLER_SEND_METRICS: "false"
 jobs:
+  node-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:starter
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.18.1
+      - run: node scripts/check-node-compat.mjs
   first-run:
     strategy:
       fail-fast: false

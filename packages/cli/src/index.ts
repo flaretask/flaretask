@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "create-flaretask/require-node.mjs";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -217,7 +218,7 @@ async function main(): Promise<void> {
     }
     default: {
       if (!["help", "--help", "-h"].includes(command)) throw new Error("Unknown command. Use flaretask help.");
-      console.log(`flaretask v0.2.0
+      console.log(`flaretask v0.2.1
 
 Usage:
   flaretask init [directory] [--template basic|tour] [--yes] [--no-install]

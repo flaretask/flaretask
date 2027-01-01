@@ -114,6 +114,8 @@ for (const [f, data] of Object.entries(archive)) {
   }
 }
 const project = JSON.parse(starter("package.json"))
+assert.equal(starter(".nvmrc").trim(), "24")
+assert.equal(project.engines.node, ">=22.19.0")
 assert.equal(project.devDependencies["@flaretask/local"], "file:packages/local")
 for (const name of ["dev", "demo", "tour", "reset"]) {
   assert.equal(project.scripts[name], "node packages/local/dist/index.mjs " + name)

@@ -3,7 +3,6 @@ import { createHash, randomBytes } from "node:crypto"
 import { readFile, mkdir, writeFile, lstat } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { Miniflare } from "miniflare"
 import { migrateLocalCatalog } from "../../../scripts/local-catalog.ts"
 
 const dist = fileURLToPath(new URL(".", import.meta.url))
@@ -30,6 +29,8 @@ async function localSigningSecret(root) {
 }
 
 export async function start(root) {
+  // A static import would load undici before the launcher's Node.js check.
+  const { Miniflare } = await import("miniflare")
   // The hosted entry point has an opt-in autostart flag. Never bind a public port here.
   delete process.env.SUPERVISOR_AUTOSTART
   const { createSupervisorServer } = await import("./supervisor.mjs")

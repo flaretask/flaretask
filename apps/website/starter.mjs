@@ -149,6 +149,9 @@ Run a real task and inspect the result locally. Use Node.js 24 (minimum 22.19.0)
 and npm. Installation downloads the dependencies. No Cloudflare account or API
 key is needed for local commands.
 
+Check your version with \`node -v\`. If you need to upgrade and use nvm,
+run \`nvm install 24\` and \`nvm use 24\` in this terminal.
+
     npm install
     npm run dev
 
@@ -202,7 +205,9 @@ task code or target environment.
 
 ## 中文说明
 
-推荐 Node.js 24，最低版本为 22.19.0。解压后执行 npm install 和 npm run dev。
+运行 node -v 检查版本。推荐 Node.js 24，最低版本为 22.19.0。
+若版本过低且已安装 nvm，依次运行 nvm install 24 和 nvm use 24。
+在本目录执行 npm install 和 npm run dev，无需重建项目。
 无需云端账号。打开终端给出的控制台链接，查看 report.summary 的结果 2.50。
 把 trigger.ts 的输入改成 [4, 8] 并保存，下一次运行应得到 6.00。用 Ctrl+C 停止。
 
@@ -348,6 +353,7 @@ export async function buildStarter(outputPath) {
   put("ZOD-LICENSE", await readFile(path.join(localDir, "dist/ZOD-LICENSE"), "utf8"))
   put("LICENSE", await readFile(path.join(root, "LICENSE"), "utf8"))
   put("README.md", readme)
+  put(".nvmrc", "24\n")
   put(".gitignore", "node_modules/\n.flaretask/\n.env\n.env.*\n")
   await mkdir(path.dirname(outputPath), { recursive: true })
   await writeFile(outputPath, zipSync(files, { level: 9, mtime: new Date(2000, 0, 1) }))

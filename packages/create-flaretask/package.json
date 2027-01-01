@@ -1,6 +1,6 @@
 {
   "name": "create-flaretask",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -21,6 +21,7 @@
   },
   "files": [
     "index.mjs",
+    "require-node.mjs",
     "dist"
   ],
   "scripts": {

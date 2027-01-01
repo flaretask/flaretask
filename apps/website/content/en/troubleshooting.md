@@ -2,9 +2,24 @@
 
 Start with the `runId` and use the run detail to locate the problem in release selection, queuing, execution or result delivery. Check for prior side effects before retrying or replaying work.
 
+## Node.js version or undici startup error
+
+Run `node -v` in the terminal where you start FlareTask. Use **Node.js 24** (minimum 22.19.0). On Node 20, the 0.2.0 starter can fail in `undici` at `createZstdDecompress.bind` before the Dashboard opens.
+
+Keep your existing project. If you use nvm, run these commands in the project directory.
+
+```sh
+nvm install 24
+nvm use 24
+node -v
+npm run dev
+```
+
+For a single session with dependencies already installed, run `npx node@24 packages/local/dist/index.mjs dev`. This leaves your default Node.js version unchanged.
+
 ## Check the starter first
 
-Check `node --version`. Use Node.js 24 or at least 22.19.0. If `npm create` stopped because the destination exists, choose a new directory. If it created the project but dependency installation failed, fix npm connectivity and run `npm install` inside the project. A ZIP download also requires this install step.
+If the version check stopped `npm create` before creating a project, switch to Node.js 24 and retry the [quickstart](./quickstart). If the destination exists, choose a new directory for a new project. If dependency installation failed, fix npm connectivity and run `npm install` inside the project. A ZIP download also requires this install step.
 
 Run `npm run demo` from the project folder. This command exits after printing the result. For a persistent Dashboard, start `npm run dev` or `npm run tour` and use the link printed by this session. Stop other sessions in this folder before starting again. To archive local history, stop the launcher and run `npm run reset`.
 

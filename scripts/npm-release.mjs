@@ -83,7 +83,7 @@ export function checkPacked(row, packed, dir) {
   assert.equal(packed.version, version)
   assert.equal(packed.filename, file)
   const expected = ["package.json", "README.md", "dist/LICENSE"]
-  if (name === "create-flaretask") expected.push("index.mjs", "dist/starter.zip")
+  if (name === "create-flaretask") expected.push("index.mjs", "require-node.mjs", "dist/starter.zip")
   else if (name === "@flaretask/local") {
     expected.push("examples/tour.ts", "dist/index.mjs", "dist/worker.mjs", "dist/supervisor.mjs", "dist/ZOD-LICENSE")
     for (const migration of readdirSync(path.join(root, "apps/control-plane/migrations"))) {

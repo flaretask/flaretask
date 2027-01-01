@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "../../create-flaretask/require-node.mjs"
 import { spawn } from "node:child_process"
 import { existsSync, watch } from "node:fs"
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises"

@@ -1,6 +1,6 @@
 {
   "name": "@flaretask/agent",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -18,8 +18,8 @@
     "prepack": "node ../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@flaretask/protocol": "0.2.0",
-    "@flaretask/runtime-supervisor": "0.2.0"
+    "@flaretask/protocol": "0.2.1",
+    "@flaretask/runtime-supervisor": "0.2.1"
   },
   "license": "MIT",
   "engines": {

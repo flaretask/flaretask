@@ -12,4 +12,6 @@ Accept the default **tour** template for guided tasks and workflows. Open the pr
 
 For a single TypeScript job, use `npm create flaretask@latest my-job -- --template basic`. Pass generator options after `--`. Use `--yes` to accept defaults and `--no-install` to install later. Existing directories are never overwritten.
 
+If `node -v` shows a version below 22.19.0, switch to Node.js 24. With nvm, run `nvm install 24` and `nvm use 24`. For an existing 0.2.0 project, run `npm run dev` in the original folder after switching.
+
 [Quickstart](https://flaretask.dev/docs/quickstart) · [SDK](https://www.npmjs.com/package/@flaretask/sdk) · [Full CLI](https://www.npmjs.com/package/@flaretask/cli)

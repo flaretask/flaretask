@@ -2,9 +2,24 @@
 
 先找到 `runId`，用运行详情判断问题发生在版本选择、排队、执行还是结果上报阶段。只有确认任务没有造成重复副作用的风险后，再重试或重放。
 
+## Node.js 版本过低或启动时出现 undici 错误
+
+在启动 FlareTask 的终端运行 `node -v`。推荐 **Node.js 24**，最低版本为 22.19.0。使用 Node 20 启动 0.2.0 入门项目时，可能还没打开控制台就遇到 `undici` 的 `createZstdDecompress.bind` 报错。
+
+无需重建已有项目。若已安装 nvm，在原项目目录运行以下命令。
+
+```sh
+nvm install 24
+nvm use 24
+node -v
+npm run dev
+```
+
+如果已安装项目依赖，也可以运行 `npx node@24 packages/local/dist/index.mjs dev`，仅本次启动使用 Node.js 24，默认版本保持不变。
+
 ## 先检查入门项目
 
-运行 `node --version`，推荐 Node.js 24，最低为 22.19.0。若 `npm create` 提示目标目录已存在，请换一个新目录名。若项目已创建但安装依赖失败，检查 npm 网络连接后在项目目录运行 `npm install`。使用 ZIP 时，解压后也需要这一步。
+若 `npm create` 因版本检查未通过而没有创建项目，切换到 Node.js 24 后按[快速入门](./quickstart)重试。若新项目的目标目录已存在，请换一个新目录名。若项目已创建但安装依赖失败，检查 npm 网络连接后在项目目录运行 `npm install`。使用 ZIP 时，解压后也需要这一步。
 
 在项目目录运行 `npm run demo`。该命令会在打印结果后退出。要保持控制台开启，请运行 `npm run dev` 或 `npm run tour`，打开本次会话打印的链接。重新启动前先停止该目录中的其他会话。需要归档本地历史时，停止启动器并运行 `npm run reset`。
 

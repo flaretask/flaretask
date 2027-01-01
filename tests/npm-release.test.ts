@@ -51,7 +51,7 @@ describe("npm release boundaries", () => {
 
   it("rejects a stale dist file even with a plausible tarball name", () => {
     const row = plan.find((item: { name: string }) => item.name === "create-flaretask")
-    const files = ["README.md", "package.json", "index.mjs", "dist/starter.zip", "dist/LICENSE", "dist/extra.txt"]
+    const files = ["README.md", "package.json", "index.mjs", "require-node.mjs", "dist/starter.zip", "dist/LICENSE", "dist/extra.txt"]
     expect(() => checkPacked(row, { ...row, files: files.map(path => ({ path })) }, ".")).toThrow(/unexpected files/)
   })
 

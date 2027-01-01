@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 · 2027-01-01
+
+- The project generator, CLI and local launcher now check Node.js before creating files or starting Miniflare. Unsupported versions show the current version and how to switch to Node.js 24. The minimum remains 22.19.0.
+- New projects include an `.nvmrc` for Node.js 24. If you already created a project with 0.2.0, switch to Node.js 24 in that directory and run `npm run dev` again. Keep your existing files.
+
 ## [0.2.0 · Developer Preview](https://github.com/flaretask/flaretask/releases/tag/v0.2.0) · 2027-01-01
 
 - Run a complete local project with a Worker, scheduler, Dashboard, emulated storage and a Node executor. The website download and project generator share one template.
