@@ -1,0 +1,37 @@
+node_modules/
+dist/
+.wrangler/
+.local-data/
+.dev.vars
+.env
+.env.local
+*.tsbuildinfo
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+*.tgz
+.flaretask/
+.dev.vars.*
+.env.*
+!.env.example
+*.pem
+*.key
+# Internal inventories, isolated experiment data and account-bound tools.
+/CLOUDFLARE_TEST_RESOURCES.md
+/docs/test-reports/
+/apps/control-plane/wrangler.cloud-test.jsonc
+/scripts/cleanup-cloudflare-test.ps1
+/experiments/dynamic-workflows/
+# Local credentials and editor state
+.npmrc
+*.p12
+*.pfx
+*.jks
+*.kdbx
+*.sqlite
+*.sqlite3
+*.db
+.netrc
+.idea/
+.vscode/

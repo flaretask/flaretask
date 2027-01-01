@@ -1,0 +1,66 @@
+{
+  "name": "flaretask",
+  "version": "0.2.0",
+  "homepage": "https://flaretask.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flaretask/flaretask.git"
+  },
+  "bugs": {
+    "url": "https://github.com/flaretask/flaretask/issues"
+  },
+  "private": true,
+  "description": "Hybrid background task platform on Cloudflare Control Plane + Managed Containers + Self-Hosted Runners",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "examples/*"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc -p tests/tsconfig.onboarding.json",
+    "build": "npm run build:starter && npm run build -w @flaretask/runtime-supervisor -w @flaretask/agent -w @flaretask/control-plane -w @flaretask/website && npm run build --workspace examples/nextjs-invoice --if-present",
+    "test": "vitest run",
+    "test:workflows": "tsc -p tests/tsconfig.workflows.json && vitest run tests/workflow tests/managed- tests/scheduler-boundaries tests/scheduler-storage tests/api-boundaries tests/console-dashboard",
+    "site:dev": "npm -w @flaretask/website run dev",
+    "site:build": "npm -w @flaretask/website run build",
+    "site:check": "npm -w @flaretask/website run check",
+    "site:pack": "npm -w @flaretask/website run bundle",
+    "site:deploy": "npm -w @flaretask/website run deploy",
+    "test:cloud": "tsx scripts/run-cloud-e2e.ts",
+    "test:watch": "vitest",
+    "start:local": "tsx scripts/start-local.ts",
+    "dev:control-plane": "npm --workspace @flaretask/control-plane run dev",
+    "dev:supervisor": "npm --workspace @flaretask/runtime-supervisor run dev",
+    "scan:example": "node packages/cli/dist/index.js scan --cwd examples/nextjs-invoice",
+    "build:example": "npm --workspace @flaretask/cli run cli -- build --cwd examples/nextjs-invoice",
+    "deploy:example": "npm --workspace @flaretask/cli run cli -- deploy --cwd examples/nextjs-invoice",
+    "dev:example": "npm --workspace @flaretask/cli run cli -- dev --cwd examples/nextjs-invoice",
+    "build:starter": "npm run build -w @flaretask/protocol -w @flaretask/sdk -w @flaretask/cli -w @flaretask/local -w create-flaretask",
+    "create": "node packages/create-flaretask/index.mjs",
+    "precreate": "npm run build:starter",
+    "cloud": "node scripts/cloud.mjs",
+    "test:cloud-cli": "vitest run tests/cloud-cli.test.ts",
+    "test:first-run": "node scripts/first-run.mjs",
+    "demo": "npm run build:starter && node scripts/first-run.mjs --demo",
+    "test:packages": "node scripts/package-check.mjs",
+    "test:integrations": "node --import tsx --test examples/integrations/recipes.test.ts",
+    "test:screenshot": "node --import tsx examples/website-screenshot/smoke.ts",
+    "check:source": "node scripts/source-check.mjs",
+    "pack:source": "node scripts/source-check.mjs --pack",
+    "check:release": "npm run check:source && npm run build && npm run typecheck && npm test -- --maxWorkers=4 && npm run test:integrations && npm run test:first-run && npm run test:packages && npm run site:pack && npm run pack:source",
+    "test:load": "tsx scripts/local-load.ts",
+    "test:soak": "tsx scripts/local-soak.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "esbuild": "^0.24.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5",
+    "fflate": "0.8.4"
+  },
+  "license": "MIT"
+}
