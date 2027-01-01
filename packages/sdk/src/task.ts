@@ -6,7 +6,6 @@ import {
   type RetryPolicy,
   type RuntimeProfile,
 } from "@flaretask/protocol";
-import type { z } from "zod";
 import {
   triggerAndWaitTaskById,
   triggerTaskById,
@@ -103,8 +102,19 @@ export interface TaskDefinitionOptions<TInput, TOutput>
   run: (input: TInput, ctx: TaskContext) => Promise<TOutput>;
 }
 
-export interface SchemaTaskDefinitionOptions<TSchema extends z.ZodTypeAny, TOutput>
-  extends TaskLifecycleHooks<z.output<TSchema>, TOutput> {
+// Zod 3 and 4 share these type markers and parser methods. A structural
+// constraint also works when the application has its own copy of Zod.
+export interface TaskSchema<TInput = unknown, TParsedInput = unknown> {
+  readonly _input: TInput;
+  readonly _output: TParsedInput;
+  parse(value: unknown): TParsedInput;
+  safeParse(value: unknown):
+    | { success: true; data: TParsedInput }
+    | { success: false; error: { message: string } };
+}
+
+export interface SchemaTaskDefinitionOptions<TSchema extends TaskSchema, TOutput>
+  extends TaskLifecycleHooks<TSchema["_output"], TOutput> {
   id: string;
   schema: TSchema;
   runtime?: RuntimeProfile;
@@ -115,9 +125,9 @@ export interface SchemaTaskDefinitionOptions<TSchema extends z.ZodTypeAny, TOutp
   maxDuration?: DurationInput;
   timeoutSec?: number;
   leaseDurationSec?: number;
-  concurrency?: ConcurrencyConfig<z.output<TSchema>>;
+  concurrency?: ConcurrencyConfig<TSchema["_output"]>;
   retry?: TaskRetryDefaults;
-  run: (input: z.output<TSchema>, ctx: TaskContext) => Promise<TOutput>;
+  run: (input: TSchema["_output"], ctx: TaskContext) => Promise<TOutput>;
 }
 
 export interface DefinedTask<TInput = unknown, TOutput = unknown, TParsedInput = TInput>
@@ -133,7 +143,7 @@ export interface DefinedTask<TInput = unknown, TOutput = unknown, TParsedInput =
   readonly leaseDurationSec: number;
   readonly concurrency?: ConcurrencyConfig<TParsedInput>;
   readonly retry: RetryPolicy;
-  readonly schema?: z.ZodType<TParsedInput, z.ZodTypeDef, TInput>;
+  readonly schema?: TaskSchema<TInput, TParsedInput>;
   readonly onStartAttempt?: TaskLifecycleHooks<TParsedInput, TOutput>["onStartAttempt"];
   readonly onSuccess?: TaskLifecycleHooks<TParsedInput, TOutput>["onSuccess"];
   readonly onFailure?: TaskLifecycleHooks<TParsedInput, TOutput>["onFailure"];
@@ -225,12 +235,13 @@ export function task<TInput = unknown, TOutput = unknown>(
  * Defines a task with runtime Zod payload validation.
  * Invalid payloads fail immediately (`SCHEMA_VALIDATION_ERROR`, non-retryable).
  */
-export function schemaTask<TSchema extends z.ZodTypeAny, TOutput = unknown>(
+export function schemaTask<TSchema extends TaskSchema, TOutput = unknown>(
   options: SchemaTaskDefinitionOptions<TSchema, TOutput>
-): DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>> {
+): { readonly schema: TSchema } & DefinedTask<TSchema["_input"], TOutput, TSchema["_output"]> {
   validateTaskId(options.id);
 
-  const defined: DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>> = {
+  type Definition = DefinedTask<TSchema["_input"], TOutput, TSchema["_output"]>;
+  const defined: { readonly schema: TSchema } & Definition = {
     __kind: "task_platform_task",
     id: options.id,
     runtime: options.runtime ?? "node22-slim",
@@ -249,14 +260,14 @@ export function schemaTask<TSchema extends z.ZodTypeAny, TOutput = unknown>(
     catchError: options.catchError,
     run: options.run,
     trigger(payload, triggerOptions) {
-      return triggerTaskById<DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>>>(
+      return triggerTaskById<Definition>(
         options.id,
         payload,
         triggerOptions
       );
     },
     triggerAndWait(payload, triggerOptions) {
-      return triggerAndWaitTaskById<DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>>>(
+      return triggerAndWaitTaskById<Definition>(
         options.id,
         payload,
         triggerOptions

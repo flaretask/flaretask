@@ -12,7 +12,7 @@ export const INLINE_PAYLOAD_LIMIT_BYTES = 128 * 1024;
 export const PayloadRefSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("inline"),
-    json: z.unknown(),
+    json: z.unknown().optional(),
     sizeBytes: z.number().int().nonnegative(),
   }),
   z.object({
@@ -237,7 +237,7 @@ export const LogEntrySchema = z.object({
   stream: z.enum(["stdout", "stderr", "sdk"]),
   level: z.enum(["debug", "info", "warn", "error"]).default("info"),
   message: z.string(),
-  meta: z.record(z.unknown()).optional(),
+  meta: z.record(z.string(), z.unknown()).optional(),
 });
 export type LogEntry = z.infer<typeof LogEntrySchema>;
 

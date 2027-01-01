@@ -4,12 +4,11 @@ import {
   type DurationInput,
   type WorkflowWait,
 } from "@flaretask/protocol";
-import type { z } from "zod";
 import { triggerTaskById, waitForChildRun, type TaskOutput, type TaskPayload } from "./client.js";
 import type { TaskContext } from "./context.js";
 import { AbortTaskRunError, WorkflowChildError, WorkflowEventTimeoutError } from "./errors.js";
 import { getTaskRuntime } from "./runtime-context.js";
-import { task, type AnyDefinedTask, type DefinedTask, type TaskDefinitionOptions } from "./task.js";
+import { task, type AnyDefinedTask, type DefinedTask, type TaskDefinitionOptions, type TaskSchema } from "./task.js";
 
 export interface WorkflowSteps {
   /** Checkpoint one JSON result under a unique, stable name. */
@@ -222,14 +221,14 @@ async function execute<Input, Output>(
 }
 
 /** Define a durable workflow. Each resume starts run() again and reuses completed steps. */
-export function workflow<TSchema extends z.ZodTypeAny, TOutput>(
-  options: WorkflowDefinitionOptions<z.output<TSchema>, TOutput> & { schema: TSchema }
-): DefinedWorkflow<z.input<TSchema>, TOutput, z.output<TSchema>>;
+export function workflow<TSchema extends TaskSchema, TOutput>(
+  options: WorkflowDefinitionOptions<TSchema["_output"], TOutput> & { schema: TSchema }
+): { readonly schema: TSchema } & DefinedWorkflow<TSchema["_input"], TOutput, TSchema["_output"]>;
 export function workflow<TInput = unknown, TOutput = unknown>(
   options: WorkflowDefinitionOptions<TInput, TOutput>
 ): DefinedWorkflow<TInput, TOutput>;
 export function workflow<TInput, TOutput>(
-  options: WorkflowDefinitionOptions<TInput, TOutput> & { schema?: z.ZodTypeAny }
+  options: WorkflowDefinitionOptions<TInput, TOutput> & { schema?: TaskSchema }
 ) {
   const base = task<TInput, TOutput>({
     ...options,

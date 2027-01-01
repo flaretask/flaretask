@@ -50,17 +50,22 @@
     "test:screenshot": "node --import tsx examples/website-screenshot/smoke.ts",
     "check:source": "node scripts/source-check.mjs",
     "pack:source": "node scripts/source-check.mjs --pack",
-    "check:release": "npm run check:source && npm run build && npm run typecheck && npm test -- --maxWorkers=4 && npm run test:integrations && npm run test:first-run && npm run test:packages && npm run site:pack && npm run pack:source",
+    "pack:preview": "node scripts/release-assets.mjs",
+    "check:release": "npm run check:source && npm run build && npm run typecheck && npm test -- --maxWorkers=4 && npm run test:integrations && npm run test:first-run && npm run test:packages && npm run site:pack && npm run pack:source && npm run pack:preview",
     "test:load": "tsx scripts/local-load.ts",
     "test:soak": "tsx scripts/local-soak.ts"
   },
+  "overrides": {
+    "ws": "8.23.4"
+  },
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "esbuild": "^0.24.2",
+    "esbuild": "^0.28.2",
+    "fflate": "0.8.4",
+    "miniflare": "5.20261217.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.5",
-    "fflate": "0.8.4"
+    "vitest": "^4.1.12"
   },
   "license": "MIT"
 }

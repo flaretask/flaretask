@@ -57,7 +57,8 @@ export const TaskManifestEntrySchema = z.object({
   leaseDurationSec: z.number().int().min(15).max(600).default(60),
   requiredCaps: z.array(z.string()).default([]),
   concurrencyLimit: z.number().int().min(1).max(10_000).optional(),
-  retry: RetryPolicySchema.default({}),
+  // Parse the empty input through the field defaults when retry is omitted.
+  retry: RetryPolicySchema.prefault({}),
 });
 export type TaskManifestEntry = z.infer<typeof TaskManifestEntrySchema>;
 
@@ -87,7 +88,8 @@ export const ReleaseManifestSchema = z.object({
   /** Platform base runtime OCI image pinned by immutable sha256 digest (NEVER :latest). */
   runtimeImageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   codeBundle: BundleRefSchema,
-  depsBundles: z.record(TargetArchSchema, BundleRefSchema),
+  // A release can target only one architecture.
+  depsBundles: z.partialRecord(TargetArchSchema, BundleRefSchema),
   tasks: z.array(TaskManifestEntrySchema).min(1),
   schedules: z.array(ScheduleManifestEntrySchema).default([]),
   createdAt: z.string().datetime(),

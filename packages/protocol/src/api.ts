@@ -29,7 +29,8 @@ export type ReleaseMode = z.infer<typeof ReleaseModeSchema>;
 
 export const TriggerTaskRequestSchema = z.object({
   taskId: z.string().min(1).max(128),
-  input: z.unknown(),
+  // No-payload triggers can omit input when serialized to JSON.
+  input: z.unknown().optional(),
   idempotencyKey: z.string().min(1).max(256).optional(),
   /** Custom idempotency TTL in seconds (e.g. 120 for "2m" debounce, 2592000 for "30d"). Defaults to 7d. */
   idempotencyKeyTtlSec: z.number().int().min(1).max(31_536_000).optional(),

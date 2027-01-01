@@ -303,6 +303,7 @@ export async function buildStarter(outputPath) {
     type: "module",
     engines: { node: ">=22.19.0" },
     workspaces: ["packages/*"],
+    overrides: { ws: version("ws") },
     scripts: {
       dev: "node packages/local/dist/index.mjs dev",
       demo: "node packages/local/dist/index.mjs demo",
@@ -318,6 +319,7 @@ export async function buildStarter(outputPath) {
     devDependencies: {
       "@flaretask/cli": "file:packages/cli",
       "@flaretask/local": "file:packages/local",
+      miniflare: local.dependencies.miniflare,
       "@types/node": version("@types/node"),
       tsx: version("tsx"),
       typescript: version("typescript"),

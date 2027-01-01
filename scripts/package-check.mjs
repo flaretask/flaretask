@@ -1,35 +1,37 @@
 import { strict as assert } from "node:assert"
 import { existsSync } from "node:fs"
-import { readFile, writeFile, mkdir, copyFile } from "node:fs/promises"
+import { readFile, writeFile, mkdir, copyFile, readdir, lstat } from "node:fs/promises"
 import path from "node:path"
 import { run, root, sandbox, install } from "./clean-room.mjs"
+import { checkWorkspaces, checkPacked, validatePackage, verifyBundle } from "./npm-release.mjs"
 
-const packages = ["packages/protocol", "packages/sdk", "apps/runtime-supervisor", "apps/self-hosted-agent",
-  "packages/local", "packages/create-flaretask", "packages/cli"]
-const version = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")).version
+const { version, plan } = checkWorkspaces()
 await sandbox(async cwd => {
   const tarballs = []
   const exportDir = path.join(root, "dist/npm", version)
-  for (const workspace of packages) {
-    const manifest = JSON.parse(await readFile(path.join(root, workspace, "package.json"), "utf8"))
-    assert.equal(manifest.version, version)
-    assert.equal(manifest.license, "MIT")
-    assert.equal(manifest.publishConfig.access, "public")
-    for (const [name, range] of Object.entries(manifest.dependencies)) {
-      if (name.startsWith("@flaretask/") || name === "create-flaretask") assert.equal(range, version)
-    }
-    const [packed] = JSON.parse(await run(root, ["npm", "pack", "-w", "./" + workspace, "--json", "--pack-destination", cwd]))
-    assert.ok(packed.files.some(f => f.path === "dist/LICENSE"))
-    assert.ok(packed.files.some(f => f.path === "README.md"), "Missing README for " + manifest.name)
-    for (const { path: file } of packed.files) {
-      assert.ok(!/\.env|\.log$|\.test\.|\.wrangler|\.local-data|\.dev\.vars|node_modules\//.test(file), "Unexpected package file " + file)
-    }
-    tarballs.push(packed.filename)
+  for (const row of plan) {
+    const result = JSON.parse(await run(root, ["npm", "pack", "-w", "./" + row.workspace, "--json", "--pack-destination", cwd]))
+    assert.equal(result.length, 1)
+    const [packed] = result
+    tarballs.push(checkPacked(row, packed, cwd))
     console.log("Packed", packed.name, packed.version, packed.size, "bytes")
   }
 
-  await writeFile(path.join(cwd, "package.json"), JSON.stringify({ private: true, type: "module" }))
-  await run(cwd, ["npm", ...install, ...tarballs.map(t => "./" + t)])
+  const { overrides } = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
+  await writeFile(path.join(cwd, "package.json"), JSON.stringify({ private: true, type: "module", overrides }))
+  await run(cwd, ["npm", ...install, "--ignore-scripts", ...tarballs.map(t => "./" + t.filename)])
+  const installed = JSON.parse(await readFile(path.join(cwd, "package-lock.json"), "utf8"))
+  assert.equal(installed.packages["node_modules/ws"].version, overrides.ws)
+  assert.ok(!installed.packages["node_modules/miniflare/node_modules/ws"])
+  for (const row of plan) {
+    const dir = path.join(cwd, "node_modules", row.name)
+    const pkg = JSON.parse(await readFile(path.join(dir, "package.json"), "utf8"))
+    validatePackage(row.workspace, pkg, version)
+    assert.deepEqual(await readFile(path.join(dir, "dist/LICENSE")), await readFile(path.join(root, "LICENSE")))
+    for (const bin of Object.values(pkg.bin ?? {})) {
+      assert.match(await readFile(path.join(dir, bin), "utf8"), /^#!\/usr\/bin\/env node\r?\n/)
+    }
+  }
   const cli = "node_modules/@flaretask/cli/dist/index.js"
   const create = "node_modules/create-flaretask/index.mjs"
   await run(cwd, ["--input-type=module", "-e", `
@@ -40,7 +42,7 @@ await sandbox(async cwd => {
     if (![schemaTask, workflow, createTasksClient, SelfHostedAgent, createSupervisorServer].every(f=>typeof f==="function")) process.exit(1)
   `])
   await run(cwd, ["node_modules/@flaretask/agent/dist/cli.js", "--help"])
-  await run(cwd, [cli, "--help"])
+  assert.ok((await run(cwd, [cli, "--help"])).includes("flaretask v" + version + "\n"), "Update the CLI version banner")
   await run(cwd, [cli, "init", "basic", "--no-install", "--yes", "--template", "basic"])
   assert.ok(!existsSync(path.join(cwd, "basic/workers/tour.ts")))
   assert.match(await run(cwd, [create, "basic", "--yes"], { expectFailure: true }), /already exists/)
@@ -53,7 +55,16 @@ await sandbox(async cwd => {
   assert.match(await run(app, [path.join(cwd, cli), "secrets", "sync", "--dryrun"], { expectFailure: true }), /Invalid options/)
   assert.match(await run(app, [path.join(cwd, "node_modules/@flaretask/local/dist/index.mjs"), "demo"]), /"mean":"2.50"/)
   assert.match(await run(app, ["npm", "run", "demo"]), /"mean":"2.50"/)
+  if (process.argv.includes("--no-export")) return
   await mkdir(exportDir, { recursive: true })
-  for (const file of tarballs) await copyFile(path.join(cwd, file), path.join(exportDir, file))
+  const allowed = new Set(["release.json", ...tarballs.map(t => t.filename)])
+  for (const file of await readdir(exportDir)) {
+    const stat = await lstat(path.join(exportDir, file))
+    assert.ok(allowed.has(file) && stat.isFile() && stat.nlink === 1, "Inspect unexpected content in " + exportDir)
+  }
+  for (const { filename } of tarballs) await copyFile(path.join(cwd, filename), path.join(exportDir, filename))
+  await writeFile(path.join(exportDir, "release.json"), JSON.stringify({ version, packages: tarballs }, null, 2) + "\n")
+  const { hash } = verifyBundle(exportDir, version)
+  console.log("Release manifest SHA-256", hash)
   console.log("Verified local tarballs and both templates. Release candidates:", exportDir)
 })
