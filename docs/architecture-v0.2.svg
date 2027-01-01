@@ -1,0 +1,314 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 1036" width="1120" height="1036" role="img" aria-labelledby="title desc" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, system-ui, -apple-system, sans-serif">
+  <title id="title">后台任务平台架构图 v0.2（重构版）</title>
+  <desc id="desc">双层不可变产物（平台固定底座镜像 + R2 内容寻址包）、控制面解耦（RunShardDO / PoolCoordinatorDO / ScheduleDO / 独立日志与读索引）、以及硬件隔离的托管容器与多架构自有 Runner 混合执行架构。</desc>
+
+  <defs>
+    <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#162B40" flood-opacity="0.06"/>
+    </filter>
+    <marker id="ar-purple" markerWidth="9" markerHeight="10" refX="7.5" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5L7.5 5 1.5 8.5" fill="none" stroke="#564282" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ar-blue" markerWidth="9" markerHeight="10" refX="7.5" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5L7.5 5 1.5 8.5" fill="none" stroke="#204C7E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ar-teal" markerWidth="9" markerHeight="10" refX="7.5" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5L7.5 5 1.5 8.5" fill="none" stroke="#145D5A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ar-amber" markerWidth="9" markerHeight="10" refX="7.5" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5L7.5 5 1.5 8.5" fill="none" stroke="#7A4B18" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ar-slate" markerWidth="9" markerHeight="10" refX="7.5" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1.5 1.5L7.5 5 1.5 8.5" fill="none" stroke="#4D6176" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1120" height="1036" fill="#FFFFFF"/>
+
+  <!-- Header -->
+  <text x="36" y="42" font-size="23" font-weight="700" fill="#162B40">后台任务平台架构 v0.2（重构版）</text>
+  <text x="1084" y="40" font-size="13" font-weight="500" text-anchor="end" fill="#4D6176">双层不可变产物  ·  控制面解耦  ·  Cloudflare + 自有混合执行</text>
+  <text x="36" y="68" font-size="13.5" fill="#4D6176">平台固定底座镜像 + R2 内容寻址任务包（绕开 50 GB 镜像墙与重部署中断）；RunShardDO 与 PoolCoordinatorDO 分权；1 Agent 1 WSS。</text>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 01: BUILD, VERIFY & TWO-LAYER IMMUTABLE ARTIFACTS (y=88..244)    -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="88" width="1048" height="156" rx="12" fill="#F8F6FC" stroke="#D5C8EB" stroke-width="1.2"/>
+  <rect x="52" y="99" width="26" height="18" rx="4" fill="#564282"/>
+  <text x="65" y="112" font-size="11" font-weight="700" text-anchor="middle" fill="#FFFFFF">01</text>
+  <text x="86" y="113" font-size="13" font-weight="700" fill="#473C73">构建、验收与双层不可变产物发布（独立隔离构建 · 与部署彻底分权）</text>
+
+  <!-- B01-1: Next.js Repo & CLI -->
+  <g filter="url(#card-shadow)">
+    <rect x="54" y="130" width="222" height="96" rx="8" fill="#FFFFFF" stroke="#C5B6E2" stroke-width="1.2"/>
+    <rect x="54" y="130" width="222" height="5" rx="2.5" fill="#6D4A9B"/>
+  </g>
+  <text x="165" y="158" font-size="14" font-weight="700" text-anchor="middle" fill="#162B40">Next.js 仓库 &amp; CLI</text>
+  <text x="165" y="179" font-size="12" text-anchor="middle" fill="#4D6176">workers/ + 共享 lib/ 依赖图扫描</text>
+  <text x="165" y="198" font-size="11.5" text-anchor="middle" fill="#564282">内容哈希定版 · 纯前端改动零重建</text>
+  <text x="165" y="215" font-size="11" text-anchor="middle" fill="#6D7F92">内置本地热重载 dev（零 Docker）</text>
+
+  <!-- B01-2: Isolated Build Farm -->
+  <g filter="url(#card-shadow)">
+    <rect x="316" y="130" width="222" height="96" rx="8" fill="#FFFFFF" stroke="#C5B6E2" stroke-width="1.2"/>
+    <rect x="316" y="130" width="222" height="5" rx="2.5" fill="#6D4A9B"/>
+  </g>
+  <text x="427" y="158" font-size="14" font-weight="700" text-anchor="middle" fill="#162B40">隔离构建集群</text>
+  <text x="427" y="179" font-size="12" text-anchor="middle" fill="#4D6176">独立 Linux 沙箱 + BuildKit 缓存</text>
+  <text x="427" y="198" font-size="11.5" text-anchor="middle" fill="#564282">代码增量 5~15s · 原生 amd64/arm64</text>
+  <text x="427" y="215" font-size="11" text-anchor="middle" fill="#6D7F92">无生产密钥 · 无 CF 部署令牌</text>
+
+  <!-- B01-3: R2 Artifacts + Base Images -->
+  <g filter="url(#card-shadow)">
+    <rect x="578" y="130" width="226" height="96" rx="8" fill="#FFFFFF" stroke="#C5B6E2" stroke-width="1.2"/>
+    <rect x="578" y="130" width="226" height="5" rx="2.5" fill="#6D4A9B"/>
+  </g>
+  <text x="691" y="158" font-size="14" font-weight="700" text-anchor="middle" fill="#162B40">双层不可变产物库</text>
+  <text x="691" y="179" font-size="12" text-anchor="middle" fill="#4D6176">R2 存 deps/code.tar.zst (SHA-256)</text>
+  <text x="691" y="198" font-size="11.5" text-anchor="middle" fill="#564282">CF Registry 仅放 3~5 个平台底座</text>
+  <text x="691" y="215" font-size="11" text-anchor="middle" fill="#6D7F92">无限版本保留 · 彻底绕开 50 GB 墙</text>
+
+  <!-- B01-4: Release Controller & D1 -->
+  <g filter="url(#card-shadow)">
+    <rect x="844" y="130" width="222" height="96" rx="8" fill="#FFFFFF" stroke="#C5B6E2" stroke-width="1.2"/>
+    <rect x="844" y="130" width="222" height="5" rx="2.5" fill="#6D4A9B"/>
+  </g>
+  <text x="955" y="158" font-size="14" font-weight="700" text-anchor="middle" fill="#162B40">发布控制器 &amp; D1 目录</text>
+  <text x="955" y="179" font-size="12" text-anchor="middle" fill="#4D6176">验签 · 无副作用加载探针 · 转正</text>
+  <text x="955" y="198" font-size="11.5" text-anchor="middle" fill="#564282">两阶段墓碑 GC（消除 TOCTOU）</text>
+  <text x="955" y="215" font-size="11" text-anchor="middle" fill="#6D7F92">版本清单 · 资源池 · 加密密钥元数据</text>
+
+  <!-- Layer 01 Internal Arrows -->
+  <path d="M276 178H314" fill="none" stroke="#564282" stroke-width="1.6" marker-end="url(#ar-purple)"/>
+  <text x="295" y="170" font-size="11" font-weight="500" text-anchor="middle" fill="#564282">推送</text>
+  <path d="M538 178H576" fill="none" stroke="#564282" stroke-width="1.6" marker-end="url(#ar-purple)"/>
+  <text x="557" y="170" font-size="11" font-weight="500" text-anchor="middle" fill="#564282">暂存</text>
+  <path d="M804 178H842" fill="none" stroke="#564282" stroke-width="1.6" marker-end="url(#ar-purple)"/>
+  <text x="823" y="170" font-size="11" font-weight="500" text-anchor="middle" fill="#564282">验收</text>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 02: CLOUDFLARE CONTROL PLANE & DECOUPLED SCHEDULING (y=284..598) -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="284" width="1048" height="314" rx="12" fill="#F3F8FD" stroke="#BED3E8" stroke-width="1.2"/>
+  <rect x="52" y="295" width="26" height="18" rx="4" fill="#204C7E"/>
+  <text x="65" y="308" font-size="11" font-weight="700" text-anchor="middle" fill="#FFFFFF">02</text>
+  <text x="86" y="309" font-size="13" font-weight="700" fill="#1E4470">Cloudflare 控制面与解耦调度层（状态分片、资源池网关、动态定时与独立观测）</text>
+
+  <!-- Row 2A (y=326..412) -->
+  <!-- C2A-1: Callers -->
+  <g filter="url(#card-shadow)">
+    <rect x="54" y="326" width="198" height="86" rx="8" fill="#FFFFFF" stroke="#B4CBE2" stroke-width="1.2"/>
+    <rect x="54" y="326" width="198" height="4" rx="2" fill="#245895"/>
+  </g>
+  <text x="153" y="352" font-size="13.5" font-weight="700" text-anchor="middle" fill="#162B40">调用方 &amp; 前端订阅</text>
+  <text x="153" y="372" font-size="11.5" text-anchor="middle" fill="#4D6176">Next.js SDK · Webhook</text>
+  <text x="153" y="390" font-size="11" text-anchor="middle" fill="#204C7E">runId 级只读 JWT（防 IDOR）</text>
+
+  <!-- C2A-2: Entrance Worker -->
+  <g filter="url(#card-shadow)">
+    <rect x="304" y="326" width="234" height="86" rx="8" fill="#FFFFFF" stroke="#B4CBE2" stroke-width="1.2"/>
+    <rect x="304" y="326" width="234" height="4" rx="2" fill="#245895"/>
+  </g>
+  <text x="421" y="352" font-size="13.5" font-weight="700" text-anchor="middle" fill="#162B40">入口 Worker（无状态网关）</text>
+  <text x="421" y="372" font-size="11.5" text-anchor="middle" fill="#4D6176">鉴权 · strict-with-grace 宽限解析</text>
+  <text x="421" y="390" font-size="11" text-anchor="middle" fill="#204C7E">大输入 &gt;128KB 自动卸载至 R2</text>
+
+  <!-- C2A-3: ScheduleDO -->
+  <g filter="url(#card-shadow)">
+    <rect x="588" y="326" width="194" height="86" rx="8" fill="#FFFFFF" stroke="#B4CBE2" stroke-width="1.2"/>
+    <rect x="588" y="326" width="194" height="4" rx="2" fill="#245895"/>
+  </g>
+  <text x="685" y="352" font-size="13.5" font-weight="700" text-anchor="middle" fill="#162B40">ScheduleDO</text>
+  <text x="685" y="372" font-size="11.5" text-anchor="middle" fill="#4D6176">动态用户 Cron + 时区/DST</text>
+  <text x="685" y="390" font-size="11" text-anchor="middle" fill="#204C7E">按 scheduleId:epoch 幂等触发</text>
+
+  <!-- C2A-4: Queues + Read Index + DLQ -->
+  <g filter="url(#card-shadow)">
+    <rect x="826" y="326" width="240" height="86" rx="8" fill="#FFFFFF" stroke="#B4CBE2" stroke-width="1.2"/>
+    <rect x="826" y="326" width="240" height="4" rx="2" fill="#245895"/>
+  </g>
+  <text x="946" y="352" font-size="13.5" font-weight="700" text-anchor="middle" fill="#162B40">Queues · 读索引 · DLQ</text>
+  <text x="946" y="372" font-size="11.5" text-anchor="middle" fill="#4D6176">控制台多维检索 · 死信队列重放</text>
+  <text x="946" y="390" font-size="11" text-anchor="middle" fill="#204C7E">通知补发 · 租户用量与账单熔断</text>
+
+  <!-- Row 2B (y=468..574) -->
+  <!-- C2B-1: Workflows -->
+  <g filter="url(#card-shadow)">
+    <rect x="54" y="468" width="198" height="106" rx="8" fill="#FFFFFF" stroke="#B4CBE2" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <rect x="54" y="468" width="198" height="4" rx="2" fill="#6B8BAE"/>
+  </g>
+  <text x="153" y="496" font-size="13.5" font-weight="700" text-anchor="middle" fill="#162B40">Workflows（可选）</text>
+  <text x="153" y="517" font-size="11.5" text-anchor="middle" fill="#4D6176">跨小时等待 · 审批 · 多步 DAG</text>
+  <text x="153" y="536" font-size="11" text-anchor="middle" fill="#204C7E">显式子任务版本契约防漂移</text>
+  <text x="153" y="555" font-size="11" text-anchor="middle" fill="#6D7F92">等待期零容器槽位占用</text>
+
+  <!-- C2B-2: RunShardDO -->
+  <g filter="url(#card-shadow)">
+    <rect x="296" y="468" width="268" height="106" rx="8" fill="#FFFFFF" stroke="#245895" stroke-width="1.6"/>
+    <rect x="296" y="468" width="268" height="5" rx="2.5" fill="#245895"/>
+  </g>
+  <text x="430" y="494" font-size="14" font-weight="700" text-anchor="middle" fill="#162B40">RunShardDO（水平状态分片）</text>
+  <text x="430" y="514" font-size="11.5" text-anchor="middle" fill="#4D6176">SQLite ACID · 分批防惊群 Alarm</text>
+  <text x="430" y="533" font-size="11.5" text-anchor="middle" fill="#204C7E">Run · Attempt · 租约 Fencing · Outbox</text>
+  <text x="430" y="552" font-size="11" text-anchor="middle" fill="#6D7F92">定期归档压缩（永不爆 10 GB）· 不握 WSS</text>
+
+  <!-- C2B-3: PoolCoordinatorDO -->
+  <g filter="url(#card-shadow)">
+    <rect x="614" y="468" width="268" height="106" rx="8" fill="#FFFFFF" stroke="#245895" stroke-width="1.6"/>
+    <rect x="614" y="468" width="268" height="5" rx="2.5" fill="#245895"/>
+  </g>
+  <text x="748" y="494" font-size="14" font-weight="700" text-anchor="middle" fill="#162B40">PoolCoordinatorDO（资源池网关）</text>
+  <text x="748" y="514" font-size="11.5" text-anchor="middle" fill="#4D6176">WebSocket Hibernation（空闲零计费）</text>
+  <text x="748" y="533" font-size="11.5" text-anchor="middle" fill="#204C7E">1 Agent 1 WSS · 全池无碎片槽位匹配</text>
+  <text x="748" y="552" font-size="11" text-anchor="middle" fill="#6D7F92">Concurrency Key 限流 · 吊销即踢下线</text>
+
+  <!-- C2B-4: Log Ingest -->
+  <g filter="url(#card-shadow)">
+    <rect x="910" y="468" width="156" height="106" rx="8" fill="#FFFFFF" stroke="#B4CBE2" stroke-width="1.2"/>
+    <rect x="910" y="468" width="156" height="4" rx="2" fill="#4D6176"/>
+  </g>
+  <text x="988" y="496" font-size="13.5" font-weight="700" text-anchor="middle" fill="#162B40">独立日志链路</text>
+  <text x="988" y="517" font-size="11.5" text-anchor="middle" fill="#4D6176">Log Ingest Worker</text>
+  <text x="988" y="536" font-size="11" text-anchor="middle" fill="#204C7E">直写 R2 / 日志库</text>
+  <text x="988" y="555" font-size="11" text-anchor="middle" fill="#6D7F92">按需 LiveTailDO</text>
+
+  <!-- Cross-Layer 01 -> 02 Arrows (Gutter y=244..284) -->
+  <path d="M955 226 V264 H421 V324" fill="none" stroke="#564282" stroke-width="1.5" marker-end="url(#ar-purple)"/>
+  <rect x="548" y="254" width="276" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="686" y="268" font-size="11" font-weight="600" text-anchor="middle" fill="#564282">版本目录 / 池策略（边缘缓存 + 吊销主动失效）</text>
+
+  <path d="M153 226 V324" fill="none" stroke="#564282" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#ar-purple)"/>
+  <rect x="160" y="254" width="102" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="211" y="268" font-size="11" font-weight="500" text-anchor="middle" fill="#564282">Vercel 独立部署</text>
+
+  <!-- Layer 02 Internal Arrows -->
+  <path d="M254 369 H302" fill="none" stroke="#204C7E" stroke-width="1.6" marker-start="url(#ar-blue)" marker-end="url(#ar-blue)"/>
+  <text x="278" y="360" font-size="10.5" font-weight="500" text-anchor="middle" fill="#204C7E">触发/查询</text>
+
+  <path d="M586 369 H540" fill="none" stroke="#204C7E" stroke-width="1.5" marker-end="url(#ar-blue)"/>
+  <text x="563" y="360" font-size="10.5" font-weight="500" text-anchor="middle" fill="#204C7E">定时</text>
+
+  <path d="M421 414 V466" fill="none" stroke="#204C7E" stroke-width="1.7" marker-start="url(#ar-blue)" marker-end="url(#ar-blue)"/>
+  <text x="411" y="444" font-size="11" font-weight="600" text-anchor="end" fill="#204C7E">锁版本 · 幂等入队</text>
+
+  <path d="M254 521 H294" fill="none" stroke="#204C7E" stroke-width="1.5" stroke-dasharray="4 3" marker-start="url(#ar-blue)" marker-end="url(#ar-blue)"/>
+  <text x="274" y="512" font-size="10.5" text-anchor="middle" fill="#204C7E">编排</text>
+
+  <path d="M566 521 H612" fill="none" stroke="#204C7E" stroke-width="1.8" marker-start="url(#ar-blue)" marker-end="url(#ar-blue)"/>
+  <text x="589" y="508" font-size="10.5" font-weight="600" text-anchor="middle" fill="#204C7E">票据/</text>
+  <text x="589" y="538" font-size="10.5" font-weight="600" text-anchor="middle" fill="#204C7E">租约</text>
+
+  <!-- RunShardDO -> Queues/ReadIndex (cleanly routed in y=440 internal gutter) -->
+  <path d="M525 468 V440 H946 V414" fill="none" stroke="#204C7E" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#ar-blue)"/>
+  <rect x="615" y="430" width="244" height="20" rx="4" fill="#F3F8FD"/>
+  <text x="737" y="444" font-size="11" font-weight="500" text-anchor="middle" fill="#204C7E">Outbox 事务事件 → 异步读索引 / 通知 / DLQ</text>
+
+  <!-- ====================================================================== -->
+  <!-- LAYER 03: HYBRID EXECUTION PLANE & SCOPED R2 DATA PLANE (y=668..938)   -->
+  <!-- ====================================================================== -->
+  <rect x="36" y="668" width="1048" height="270" rx="12" fill="#F7FAF9" stroke="#C5D8D6" stroke-width="1.2"/>
+  <rect x="52" y="679" width="26" height="18" rx="4" fill="#145D5A"/>
+  <text x="65" y="692" font-size="11" font-weight="700" text-anchor="middle" fill="#FFFFFF">03</text>
+  <text x="86" y="693" font-size="13" font-weight="700" fill="#145154">混合执行面与授权数据面（同包同协议 · 进程级硬隔离 · 零账号级 Registry 密钥外泄）</text>
+
+  <!-- Left: Managed Execution Pool (Teal) -->
+  <rect x="54" y="710" width="382" height="210" rx="10" fill="#EBF6F5" stroke="#8CC2BC" stroke-width="1.3"/>
+  <text x="70" y="732" font-size="13" font-weight="700" fill="#145D5A">托管执行池（Cloudflare Containers）</text>
+
+  <g filter="url(#card-shadow)">
+    <rect x="70" y="746" width="166" height="72" rx="7" fill="#FFFFFF" stroke="#8CC2BC" stroke-width="1.2"/>
+  </g>
+  <text x="153" y="769" font-size="12.5" font-weight="700" text-anchor="middle" fill="#162B40">平台执行 Worker</text>
+  <text x="153" y="788" font-size="11" text-anchor="middle" fill="#4D6176">仅绑 3~5 固定底座</text>
+  <text x="153" y="805" font-size="10.5" text-anchor="middle" fill="#145D5A">用户发版零重部署</text>
+
+  <g filter="url(#card-shadow)">
+    <rect x="254" y="746" width="166" height="72" rx="7" fill="#FFFFFF" stroke="#8CC2BC" stroke-width="1.2"/>
+  </g>
+  <text x="337" y="769" font-size="12.5" font-weight="700" text-anchor="middle" fill="#162B40">InstanceDO（区域亲和）</text>
+  <text x="337" y="788" font-size="11" text-anchor="middle" fill="#4D6176">租户/项目/环境隔离</text>
+  <text x="337" y="805" font-size="10.5" text-anchor="middle" fill="#145D5A">主动续活防误杀</text>
+
+  <path d="M236 782 H252" fill="none" stroke="#145D5A" stroke-width="1.5" marker-end="url(#ar-teal)"/>
+
+  <g filter="url(#card-shadow)">
+    <rect x="70" y="834" width="350" height="70" rx="7" fill="#FFFFFF" stroke="#145D5A" stroke-width="1.4"/>
+  </g>
+  <text x="245" y="857" font-size="12.5" font-weight="700" text-anchor="middle" fill="#162B40">独立 MicroVM → Supervisor + 每尝试独立子进程</text>
+  <text x="245" y="876" font-size="11" text-anchor="middle" fill="#4D6176">本地缓存 deps/code · SIGKILL 硬取消 · 1 尝试 / 进程防 OOM 连坐</text>
+  <text x="245" y="893" font-size="10.5" text-anchor="middle" fill="#145D5A">默认 sleepAfter 60s（压缩长尾内存计费）</text>
+
+  <path d="M337 818 V832" fill="none" stroke="#145D5A" stroke-width="1.5" marker-start="url(#ar-teal)" marker-end="url(#ar-teal)"/>
+
+  <!-- Center: R2 Scoped Data Plane (Slate) -->
+  <g filter="url(#card-shadow)">
+    <rect x="462" y="710" width="196" height="210" rx="10" fill="#F2F5F8" stroke="#9EB0C4" stroke-width="1.4"/>
+    <rect x="462" y="710" width="196" height="32" rx="10" fill="#4D6176"/>
+    <rect x="462" y="728" width="196" height="14" fill="#4D6176"/>
+  </g>
+  <text x="560" y="732" font-size="13" font-weight="700" text-anchor="middle" fill="#FFFFFF">R2 授权数据面</text>
+  <text x="560" y="764" font-size="12" font-weight="600" text-anchor="middle" fill="#162B40">双层产物库 + 业务数据</text>
+  <text x="560" y="786" font-size="11" text-anchor="middle" fill="#4D6176">• deps / code 不可变包</text>
+  <text x="560" y="806" font-size="11" text-anchor="middle" fill="#4D6176">• 大输入 / 产物 / 检查点</text>
+  <line x1="482" y1="824" x2="638" y2="824" stroke="#CFD9E3" stroke-width="1"/>
+  <text x="560" y="845" font-size="11" font-weight="600" text-anchor="middle" fill="#204C7E">按有效租约动态签发</text>
+  <text x="560" y="864" font-size="11" text-anchor="middle" fill="#4D6176">短时单前缀 Presigned URL</text>
+  <text x="560" y="883" font-size="11" text-anchor="middle" fill="#4D6176">&gt;100 MiB 分片直传</text>
+  <text x="560" y="902" font-size="10.5" text-anchor="middle" fill="#145D5A">零跨租户凭据泄露</text>
+
+  <!-- Right: Self-Hosted Execution Pool (Amber) -->
+  <rect x="684" y="710" width="382" height="210" rx="10" fill="#FBF5EC" stroke="#D9B88C" stroke-width="1.3"/>
+  <text x="700" y="732" font-size="13" font-weight="700" fill="#7A4B18">自有 Runner 池（VPS · GPU · 私有网络）</text>
+
+  <g filter="url(#card-shadow)">
+    <rect x="700" y="746" width="350" height="72" rx="7" fill="#FFFFFF" stroke="#D9B88C" stroke-width="1.2"/>
+  </g>
+  <text x="875" y="769" font-size="12.5" font-weight="700" text-anchor="middle" fill="#162B40">自有 Runner Agent（仅需出站连接）</text>
+  <text x="875" y="788" font-size="11" text-anchor="middle" fill="#4D6176">单条加密 WSS · 批量心跳 · 启动孤儿容器对账</text>
+  <text x="875" y="805" font-size="10.5" text-anchor="middle" fill="#7A4B18">凭据吊销秒级断连 · 支持 maxAttempts=1 断线保护</text>
+
+  <g filter="url(#card-shadow)">
+    <rect x="700" y="834" width="350" height="70" rx="7" fill="#FFFFFF" stroke="#7A4B18" stroke-width="1.4"/>
+  </g>
+  <text x="875" y="857" font-size="12.5" font-weight="700" text-anchor="middle" fill="#162B40">隔离任务容器（原生 amd64 / arm64）</text>
+  <text x="875" y="876" font-size="11" text-anchor="middle" fill="#4D6176">官方多架构底座 + 验签挂载 R2 包（或自定义镜像逃生舱）</text>
+  <text x="875" y="893" font-size="10.5" text-anchor="middle" fill="#7A4B18">--read-only · --cap-drop=ALL · 禁挂 docker.sock</text>
+
+  <path d="M875 818 V832" fill="none" stroke="#7A4B18" stroke-width="1.5" marker-start="url(#ar-amber)" marker-end="url(#ar-amber)"/>
+
+  <!-- ====================================================================== -->
+  <!-- CROSS-LAYER 02 <-> 03 BUSES (Generous 70px Gutter: y=598..668)         -->
+  <!-- ====================================================================== -->
+
+  <!-- Lane 1 (y=616): PoolCoordinatorDO <-> Managed Pool & Self-Hosted Pool -->
+  <path d="M716 576 V616 H153 V708" fill="none" stroke="#145D5A" stroke-width="1.9" marker-start="url(#ar-teal)" marker-end="url(#ar-teal)"/>
+  <rect x="172" y="606" width="174" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="259" y="620" font-size="11" font-weight="600" text-anchor="middle" fill="#145D5A">异步派发 / 槽位与批量续租</text>
+
+  <path d="M780 576 V616 H875 V708" fill="none" stroke="#7A4B18" stroke-width="1.9" marker-start="url(#ar-amber)" marker-end="url(#ar-amber)"/>
+  <rect x="772" y="606" width="176" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="860" y="620" font-size="11" font-weight="600" text-anchor="middle" fill="#7A4B18">1 Agent 1 WSS 派发/批量心跳</text>
+
+  <!-- Lane 2 (y=646): Direct Lease-Fenced Callback -> RunShardDO -->
+  <path d="M388 708 V646 H430 V576" fill="none" stroke="#204C7E" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ar-blue)"/>
+  <path d="M716 708 V646 H430" fill="none" stroke="#204C7E" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <rect x="466" y="636" width="218" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="575" y="650" font-size="11" font-weight="600" text-anchor="middle" fill="#204C7E">校验租约直交 ack / complete / 签发上传</text>
+
+  <!-- Execution Pools <-> R2 Data Plane -->
+  <path d="M438 816 H460" fill="none" stroke="#145D5A" stroke-width="1.7" marker-start="url(#ar-teal)" marker-end="url(#ar-teal)"/>
+  <path d="M660 816 H682" fill="none" stroke="#7A4B18" stroke-width="1.7" marker-start="url(#ar-amber)" marker-end="url(#ar-amber)"/>
+
+  <!-- Dedicated Log Stream -> Log Ingest (Right Rail x=1016) -->
+  <path d="M1016 708 V576" fill="none" stroke="#4D6176" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#ar-slate)"/>
+  <rect x="976" y="622" width="80" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="1016" y="636" font-size="11" font-weight="600" text-anchor="middle" fill="#4D6176">独立日志流</text>
+
+  <!-- ====================================================================== -->
+  <!-- FOOTER LEGEND                                                          -->
+  <!-- ====================================================================== -->
+  <line x1="36" y1="960" x2="1084" y2="960" stroke="#D1DDE8" stroke-width="1"/>
+  <text x="36" y="984" font-size="12" fill="#4D6176">图例：实线表示核心同步/控制流，虚线表示异步回调、事件流或可选能力；DO 指 Durable Object；两端容器均直传日志至独立日志链路，不写 DO SQLite。</text>
+  <text x="36" y="1008" font-size="12" fill="#4D6176">核心不变量：① 入队锁定不可变内容哈希与产物摘要；② 永不跨租户/项目/环境共享运行态 MicroVM；③ 跨云自动接管与自定义镜像托管归入四期。</text>
+</svg>

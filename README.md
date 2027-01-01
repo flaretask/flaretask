@@ -1,0 +1,111 @@
+# FlareTask
+
+**Run TypeScript background jobs and durable workflows on your own Cloudflare account.** Your app submits a job and gets a run ID. FlareTask schedules the work, handles retries and shows the result in a live Dashboard.
+
+Use Cloudflare Containers for execution, or connect your own machines for workloads that need a particular browser, GPU or network. The scheduler stays on Cloudflare in both modes.
+
+[Website](https://flaretask.dev) · [Your first task](apps/website/content/en/quickstart.md) · [Architecture](docs/architecture.md) · [Deploy to Cloudflare](docs/cloud-deployment.md) · [Move from Trigger.dev](apps/website/content/en/trigger-dev.md) · [中文文档](apps/website/content/zh/overview.md)
+
+## Run your first job
+
+Use **Node.js 24** (minimum 22.19.0) and npm. The local demo needs no account, API key or Docker. Only run code you trust.
+
+**[Downloaded the starter](https://flaretask.dev/flaretask-starter.zip)?** Open the extracted `flaretask-starter` folder and run:
+
+```sh
+npm install
+npm run dev
+```
+
+**Working from this repository?** Create a separate project next to the checkout:
+
+```sh
+npm ci
+npm run create -- ../my-jobs --yes
+cd ../my-jobs
+npm run dev
+```
+
+For a quick check without creating a permanent project, run `npm run demo` in the repository after `npm ci`. The source and ZIP paths work before publication to npm.
+
+1. Open the private Dashboard link printed by the terminal. Select **report.summary** and look for `{"count":2,"mean":"2.50"}`. The Dashboard opens automatically in an interactive terminal. Use `npm run dev -- --no-open` to skip that.
+2. Edit `trigger.ts`. Change `[2, 3]` to `[4, 8]` and save. Watch the new run return `6.00`. Watch mode republishes and submits on save, so use test inputs.
+3. Open the original run and choose **Rerun**. It creates a separate run with the original input. Edit the JSON to try different numbers. A rerun can repeat external effects.
+4. Press Ctrl+C and try `npm run tour`. Follow parallel jobs, recovery after a failed attempt, cancellation, and an approval that frees its execution slot while it waits.
+
+For a bigger queue, try `npm run tour -- --jobs 100`. The jobs calculate thumbnail dimensions with a concurrency limit of four. `npm run reset` archives local history under `.flaretask/`. It leaves the remote deployment alone.
+
+## How a run travels
+
+```mermaid
+flowchart LR
+  app["Your website or API"] -->|SDK| api
+  subgraph cf["Your Cloudflare account"]
+    api["Worker API + Dashboard"] --> scheduler["Scheduler · Durable Objects"]
+    api --- db["D1 · catalog and run index"]
+    scheduler -->|dispatch| managed["Cloudflare Containers"]
+    scheduler --> events["Queues · run events"] --> db
+    scheduler --- r2["R2 · code, payloads and logs"]
+    scheduler --> pool["Runner pool"]
+  end
+  pool <-->|outbound WSS| runner["Optional self-hosted agents"]
+```
+
+Deploying task code creates a **release**. Calling `trigger` creates a **run**. The scheduler selects a release and grants an execution **attempt** when capacity is free. Retries belong to the same run. Workflow waits save progress and release capacity. See [one run, step by step](docs/architecture.md).
+
+In the local starter, Miniflare runs the Worker and emulates the Cloudflare bindings. A local Node supervisor executes the task. You can test the scheduling path before provisioning infrastructure. Cloudflare billing, container startup and network latency require separate live tests.
+
+## Write a task
+
+Add `workers/greet.ts` in the starter:
+
+```ts
+import { task } from "@flaretask/sdk"
+
+export const greet = task({
+  id: "welcome",
+  async run({ name }: { name: string }, ctx) {
+    ctx.logger.info("Preparing greeting")
+    return { message: "Hello, " + name + "!" }
+  },
+})
+```
+
+In `trigger.ts`, replace the `summary` type import and the line that submits the run. Keep the existing client and the JSON output so the launcher can follow the run.
+
+```ts
+import type { greet } from "./workers/greet"
+
+const run = await client.trigger<typeof greet>("welcome", { name: "FlareTask" })
+```
+
+[Task options](apps/website/content/en/tasks.md) · [Typed triggers](apps/website/content/en/trigger.md) · [Queues](apps/website/content/en/queues.md) · [Durable workflows](apps/website/content/en/workflows.md) · [Dashboard](apps/website/content/en/dashboard.md)
+
+## Deploy on Cloudflare
+
+From the source checkout, start with a **read-only preview**:
+
+```sh
+npm run build
+npm run cloud -- plan --name my-jobs
+npm run cloud -- doctor --name my-jobs
+```
+
+[Follow the setup guide](docs/cloud-deployment.md) to pin an account, save the plan, provision resources, run a managed smoke test and rotate credentials. Cloud changes require explicit confirmation and may incur charges. Retain the deployment record for upgrades and cleanup.
+
+When the control plane is ready, supply the four `TASK_PLATFORM_*` values from its project credentials in your server environment. In the starter use `npm run deploy` and `npm run trigger`. This publishes a pinned release without moving your environment default. Remove the tour examples before publishing real work. The full workspace CLI can also promote a new default. See [deployment and rollback](apps/website/content/en/deployment.md).
+
+**Deployment scope** · Developer preview for one trusted team per installation. Child processes can access host resources. Keep untrusted workloads separate. Read [security boundaries](SECURITY.md) and [release readiness](ROADMAP.md) before production use.
+
+## Explore and contribute
+
+| Start here | What you can try |
+| --- | --- |
+| [Screenshot worker](examples/website-screenshot/README.md) | Capture an offline page with Chromium on your own runner and retrieve a PNG artifact |
+| [Next.js action](examples/nextjs-invoice/app/actions.ts) | Trigger an invoice using a type-only task import |
+| [Integration recipes](examples/integrations/README.md) | Submit webhook jobs, batch email work and review generated drafts |
+| [Live tour tasks](packages/local/examples/tour.ts) | Read the exact jobs that run in the starter |
+| [Website and docs](apps/website/README.md) | Run `npm run site:dev` to view the English and Chinese guides |
+| [Contributing](CONTRIBUTING.md) | Build, test and prepare a change |
+
+[MIT license](LICENSE) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Release checklist](docs/releasing.md) · [Preview verification](docs/preview-checks.md)
