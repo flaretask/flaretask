@@ -1490,20 +1490,19 @@ dialog input {
 :lang(zh-CN) .hero h1 {
   line-height: 1.15;
 }
-@media (min-width: 1900px) {
-  .hero .sky {
-    object-fit: fill;
+@media (min-width: 1760px) {
+  .home .wrap {
+    width: clamp(1184px, 67vw, 1400px);
   }
-  .hero-in {
-    min-height: 45vw;
-    padding-top: 9.8vw;
-  }
-  .hero .wrap {
-    width: 78%;
-    max-width: 1570px;
-  }
-  .hero p {
-    max-width: 550px;
+  /* Keep the sunset and its contrast overlay centered on the content. */
+  .hero .sky,
+  .hero::after {
+    margin-inline: auto;
+    max-width: 2048px;
+    mask-image:
+      linear-gradient(90deg, transparent, #000 9%, #000 91%, transparent),
+      linear-gradient(transparent, #000 9%, #000 93%, transparent);
+    mask-composite: intersect;
   }
 }
 @media (max-width: 1150px) {

@@ -493,6 +493,30 @@ try {
   })
   page.setDefaultTimeout(5500)
   let count = 0
+  // Check the wide layout transition, the old 1900px breakpoint and 4K display scales.
+  for (const path of ["/", "/zh"]) {
+    assert.equal((await page.goto(path)).status(), 200, path)
+    await page.evaluate(async () => {
+      await Promise.all([document.fonts.ready, document.querySelector(".hero .sky").decode()])
+    })
+    for (const width of [1759, 1760, 1899, 1900, 1920, 2000, 2048, 2560, 3840]) {
+      await page.setViewportSize({ width, height: Math.round(width * 9 / 16) })
+      const { left, fit, overflow } = await page.evaluate(() => {
+        const heading = document.querySelector(".hero h1")
+        return {
+          left: [".top .brand", ".hero h1", ".architecture .flow"].map(selector =>
+            document.querySelector(selector).getBoundingClientRect().left),
+          fit: getComputedStyle(document.querySelector(".hero .sky")).objectFit,
+          overflow: document.documentElement.scrollWidth > innerWidth + 1 || heading.scrollWidth > heading.clientWidth + 1,
+        }
+      })
+      const label = path + " at " + width + "px"
+      assert.ok(Math.max(...left) - Math.min(...left) <= 1, label + " misaligned left edges: " + left)
+      assert.match(fit, /^(cover|contain)$/, label + " distorts the sunset")
+      assert.ok(!overflow, label + " overflows")
+      count++
+    }
+  }
   for (const width of [1366, 390]) {
     await page.setViewportSize({ width, height: 830 })
     for (const prefix of ["", "/zh"]) {
