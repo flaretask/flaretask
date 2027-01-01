@@ -14,6 +14,8 @@ Use Cloudflare Containers for execution, or connect your own machines for worklo
 
 ## Run your first job
 
+**[Try a live task in your browser](https://flaretask.dev/#playground)**. Change the numbers in a report, schedule a delayed run or watch a retry. These jobs run in a shared Cloudflare playground, so use sample data only. [See how access is limited](apps/playground/README.md).
+
 Use **Node.js 24** (minimum 22.19.0) and npm. The local demo needs no account, API key or Docker. Only run code you trust.
 
 **[Download the starter ZIP](https://flaretask.dev/flaretask-starter.zip)**, extract it and open the `flaretask-starter` folder. The ZIP includes the SDK and CLI, so you can try the preview before the npm launch.

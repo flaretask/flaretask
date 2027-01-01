@@ -1,6 +1,6 @@
 # FlareTask website
 
-Static English-first product pages, examples, release notes and searchable developer documentation. The Chinese site lives under `/zh`. The dashboard is served separately at `/console` on a FlareTask control plane. Browser examples simulate execution and never call a task API.
+Static English-first product pages, examples, release notes and searchable developer documentation. The Chinese site lives under `/zh`. The dashboard is served separately at `/console` on a FlareTask control plane. The live task panel on the homepage and Examples page calls [a dedicated gateway](../playground/README.md). The animated architecture diagram illustrates dispatch without provisioning hosts.
 
 ## Run locally
 
@@ -20,6 +20,8 @@ npm run site:check
 npm -w @flaretask/website run test:ui
 ```
 
+Local static builds do not have a production service binding. The UI tests provide test responses for the task panel. To exercise the deployed site, run `node apps/website/live.test.mjs --live` from the root. This explicit smoke test sends three real jobs to the public sandbox and consumes its quota.
+
 The first command builds the SDK, CLI, site and downloadable starter, checks links, sections and the ZIP, and runs a Wrangler deployment dry run. The second exercises the running local site in headless Chrome, including mobile viewports. It needs a local Chrome or Playwright Chromium installation.
 
 ## Publish only the website
@@ -34,7 +36,7 @@ The deploy command validates the build and uploads the generated assets. With Wo
 
 ## Create a portable release
 
-Run `npm run site:pack` at the repository root to create `dist/FlareTask-website.zip`. This includes the checked site assets, the standalone configuration and deployment instructions. Extract it to a new folder and run `npx wrangler@4 deploy --dry-run` there. Confirm your target Cloudflare account and Worker name before running `npx wrangler@4 deploy`. This package has no dependency on the control plane or the monorepo. For a custom origin, set `SITE_ORIGIN` before packaging.
+Run `npm run site:pack` at the repository root to create `dist/FlareTask-website.zip`. This includes the checked site assets, the standalone configuration and deployment instructions. Extract it to a new folder and run `npx wrangler@4 deploy --dry-run` there. Confirm your target Cloudflare account and Worker name before running `npx wrangler@4 deploy`. To enable live runs on your own domain, deploy the gateway separately and route the same-origin API to it. Without it, execution reports an unavailable service. For a custom origin, set `SITE_ORIGIN` before packaging.
 
 ## Edit content
 

@@ -3,7 +3,7 @@ import { chromium } from "playwright-core"
 import { slugs } from "./theme.mjs"
 import assert from "node:assert/strict"
 import fs from "node:fs"
-const baseURL = "http://127.0.0.1:8790"
+const baseURL = "http://127.0.0.1:" + Number(process.env.SITE_UI_PORT || 8790)
 const browser = await chromium.launch(
   fs.existsSync("C:/Program Files/Google/Chrome/Application/chrome.exe") ? { channel: "chrome" } : {},
 )
@@ -283,11 +283,189 @@ async function checkArchitecture(page, width) {
   assert.equal(await serverCount(flow), 4)
 }
 
+// The client runs unmodified. All playground HTTP calls terminate inside Playwright.
+async function checkPlayground() {
+  const page = await browser.newPage({
+    baseURL, reducedMotion: "reduce", permissions: ["clipboard-read", "clipboard-write"],
+  })
+  page.setDefaultTimeout(5000)
+  page.on("pageerror", e => errors.push(e.message))
+  const endpoint = "/api/playground/runs"
+  const id = "run_s0_0000000000live12345"
+  const token = (crypto.randomUUID() + crypto.randomUUID()).replaceAll("-", "")
+  const requests = [], requestIds = new Set(), replies = []
+  const record = { runId: id, token, status: "queued" }
+  const result = { runId: id, status: "succeeded", attemptCount: 1, createdAtMs: 1000, startedAtMs: 1100, finishedAtMs: 1247 }
+  const post = (task, extra = {}, status = 202) => replies.push({
+    task, extra, status, json: status === 202 ? { ...record, status: extra.delaySec ? "scheduled" : "queued" } : { error: "PRIVATE_DIAGNOSTIC" },
+  })
+  const get = (values, status = 200) => replies.push({ status, json: { ...result, ...values } })
+  await page.route("**/*", async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    try {
+      assert.equal(url.origin, baseURL)
+      if (!url.pathname.startsWith("/api/")) return route.continue()
+      const reply = replies.shift()
+      assert.ok(reply, "Unexpected API call " + request.method())
+      requests.push(request.method())
+      if (reply.task) {
+        assert.equal(request.method(), "POST")
+        assert.equal(url.href, baseURL + endpoint)
+        assert.ok(!request.headers().authorization)
+        const { requestId, ...payload } = request.postDataJSON()
+        assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+        assert.ok(!requestIds.has(requestId))
+        requestIds.add(requestId)
+        assert.deepEqual(payload, { task: reply.task, ...reply.extra })
+      } else {
+        assert.equal(request.method(), "GET")
+        assert.equal(url.href, baseURL + endpoint + "/" + id)
+        assert.equal(request.headers().authorization, "Bearer " + token)
+      }
+      await route.fulfill({ status: reply.status, json: reply.json,
+        headers: reply.status === 429 ? { "Retry-After": "27" } : {} })
+    } catch (e) {
+      errors.push(e.message)
+      await route.abort()
+    }
+  })
+  const tick = ms => page.clock.fastForward(ms)
+  const rows = page.locator("#task-rows"), run = page.locator("#run"), recheck = page.locator("[data-check]")
+  const status = value => page.locator('[data-status="' + value + '"]').waitFor()
+  const tab = i => page.locator('[data-demo="' + i + '"]').click()
+  const text = selector => page.locator(selector).textContent()
+  const privateData = async () => {
+    const html = await page.content()
+    assert.ok(!html.includes(token) && !html.includes("PRIVATE_DIAGNOSTIC"))
+    assert.ok(!page.url().includes(token))
+    assert.ok(await page.evaluate(() => !sessionStorage.length && !localStorage.length && document.documentElement.scrollWidth <= innerWidth + 1))
+  }
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") })
+  await page.clock.pauseAt(new Date("2026-01-01T00:00:02Z"))
+  await page.goto("/")
+  await status("ready")
+  await page.locator('.hero a[href="#playground"]').click()
+  await page.waitForURL("**/#playground")
+  assert.ok(await page.evaluate(() =>
+    document.querySelector("#playground").getBoundingClientRect().top >= document.querySelector(".top").getBoundingClientRect().bottom))
+  assert.ok(await page.locator("#run").isVisible())
+  await tab(1)
+  await tab(0)
+  await page.reload()
+  await status("ready")
+  assert.equal(await text("[data-run-id]"), "—")
+  for (const raw of ["", "1,,2", "NaN", "1e7", Array(21).fill(1).join(",")]) {
+    await rows.fill(raw)
+    await run.click()
+    assert.equal(await rows.getAttribute("aria-invalid"), "true")
+  }
+  assert.deepEqual(requests, [])
+  await rows.fill("-2.5, 1， 6")
+  post("report.summary", { rows: [-2.5, 1, 6] })
+  await run.click()
+  await status("queued")
+  assert.ok(await run.isDisabled())
+  assert.match(await text("[data-notice]"), /cold start/)
+  assert.equal(await text("[data-run-id]"), id)
+  await page.locator("[data-copy-id]").click()
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), id)
+  await tab(1)
+  await status("ready")
+  assert.equal(await text("[data-run-id]"), "—")
+  await tick(1499)
+  assert.deepEqual(requests, ["POST"])
+  get({ status: "running", finishedAtMs: undefined })
+  await tick(1)
+  await tab(0)
+  await status("running")
+  assert.equal(await text("[data-elapsed]"), "—")
+  await tick(1999)
+  assert.deepEqual(requests, ["POST", "GET"])
+  get({ output: { count: 3, mean: "1.50" }, logs: ["<b>safe text</b>"] })
+  await tick(1)
+  await status("succeeded")
+  assert.equal(await text("[data-elapsed]"), "247 ms")
+  assert.equal(await text("[data-attempts]"), "1")
+  assert.deepEqual(JSON.parse(await text("[data-output]")), { count: 3, mean: "1.50" })
+  assert.equal(await text("[data-logs]"), "<b>safe text</b>")
+  assert.equal(await page.locator("[data-logs] b").count(), 0)
+  await privateData()
+
+  await page.setViewportSize({ width: 320, height: 760 })
+  await page.goto("/zh/examples")
+  await tab(1)
+  assert.ok(await rows.isHidden())
+  const options = page.locator(".task-delay input")
+  assert.deepEqual(await options.evaluateAll(items => items.map(i => [i.value, i.checked])),
+    [["3", false], ["5", true], ["10", false]])
+  await options.first().check()
+  await options.last().check()
+  post("daily.digest", { delaySec: 10 })
+  await run.click()
+  await status("scheduled")
+  assert.ok(await options.first().isDisabled())
+  get({ status: "scheduled", scheduledForMs: 11_000, attemptCount: 0, startedAtMs: undefined, finishedAtMs: undefined })
+  await tick(1500)
+  await page.locator("[data-scheduled-utc]").waitFor()
+  assert.equal(await text("[data-scheduled-utc]"), "00:00:11.000")
+  assert.equal(await text("[data-attempts]"), "0")
+  get({ error: "PRIVATE_DIAGNOSTIC" }, 429)
+  await tick(2000)
+  await recheck.waitFor()
+  assert.match(await text("[data-notice]"), /27 秒/)
+  await tick(30_000)
+  assert.equal(requests.length, 6)
+  get({ output: { date: "2025-11-14", items: 3, total: 42 }, logs: [], finishedAtMs: 12_001 })
+  await recheck.click()
+  await status("succeeded")
+  assert.equal(JSON.parse(await text("[data-output]")).date, "2025-11-14")
+  assert.match(await text("[data-logs]"), /没有返回日志/)
+  assert.equal(await text("[data-scheduled-utc]"), "00:00:11.000")
+  assert.equal(await text("[data-finished-utc]"), "00:00:12.001")
+  await privateData()
+
+  await tab(2)
+  post("catalog.sync")
+  await run.click()
+  await status("queued")
+  get({ status: "retry_wait", finishedAtMs: undefined, error: "PRIVATE_DIAGNOSTIC" })
+  await tick(1500)
+  await status("retry_wait")
+  assert.equal(await text("[data-attempts]"), "1")
+  await tick(148_500)
+  await recheck.waitFor()
+  assert.match(await text("[data-notice]"), /停止自动查询/)
+  const logs = ["Attempt 1 failed with Busy", "Synced 3 items on retry", "x".repeat(180)]
+  get({ output: { synced: 3, attempts: 2 }, attemptCount: 2, logs })
+  await recheck.click()
+  await status("succeeded")
+  assert.equal(await text("[data-attempts]"), "2")
+  assert.equal(JSON.parse(await text("[data-output]")).synced, 3)
+  assert.equal(await text("[data-logs]"), logs.join("\n"))
+  await privateData()
+
+  post("catalog.sync", {}, 503)
+  await run.click()
+  await status("unavailable")
+  assert.match(await text("[data-notice]"), /暂不可用/)
+  await tick(160_000)
+  assert.deepEqual(requests, ["POST", "GET", "GET", "POST", "GET", "GET", "GET", "POST", "GET", "GET", "POST"])
+  assert.equal(replies.length, 0)
+  await privateData()
+  await page.close()
+}
+
 try {
+  await checkPlayground()
   const page = await browser.newPage({
     baseURL,
     reducedMotion: "reduce",
     permissions: ["clipboard-read", "clipboard-write"],
+  })
+  await page.route("**/api/**", route => {
+    errors.push("API request without clicking Run")
+    return route.abort()
   })
   page.on("pageerror", (e) => errors.push(e.message))
   page.on("request", (r) => {
@@ -344,12 +522,6 @@ try {
   await page.locator("dialog input").fill("Context and retries")
   await page.keyboard.press("Escape")
   await page.locator("dialog").waitFor({ state: "hidden" })
-  for (const [i, expected] of ["2.5", new Date().toISOString().slice(0, 10), "synced"].entries()) {
-    await page.locator('[data-demo="' + i + '"]').click()
-    await page.locator("#run").click()
-    await page.locator("#run:enabled").waitFor()
-    assert.ok((await page.locator(".result code").textContent()).includes(expected))
-  }
   for (const [i, pool] of ["cloudflare", "self-hosted:render", "dev:local"].entries()) {
     await page.locator('[data-pool="' + i + '"]').click()
     const snippet = await page.locator(".command:visible code").textContent()
@@ -416,7 +588,7 @@ try {
   assert.deepEqual(errors, [])
   console.log(
     count,
-    "page/viewport checks, navigation, languages, search, copy, service links, arrow alignment, live dispatch and executor switching, three demos, execution pool examples, ZIP and 404 passed",
+    "page/viewport checks, navigation, languages, search, copy, service links, arrow alignment, live dispatch and executor switching, live playground API fixtures, execution pool examples, ZIP and 404 passed",
   )
 } finally {
   await browser.close()

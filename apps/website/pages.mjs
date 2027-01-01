@@ -1,67 +1,69 @@
+import { readFileSync } from "node:fs"
 import { icon, loc, codeBlock, pages, article, esc, slugs, fire } from "./theme.mjs"
 import { architecture, cloudMark, serviceLink } from "./architecture.mjs"
+// Keep copied code runnable and in sync with the three tasks deployed to the playground.
+const [shared, ...definitions] = readFileSync(new URL("../../examples/playground/workers/demo.ts", import.meta.url), "utf8")
+  .replaceAll("\r\n", "\n").trim().split(/\n(?=export const )/)
 const demos = [
-  [
-    "summary.ts",
-    "Summary",
-    "数据汇总",
-    `import { task } from "@flaretask/sdk"
+  ["ChartColumn", "report.summary"],
+  ["CalendarClock", "daily.digest"],
+  ["Repeat2", "catalog.sync"],
+].map(([symbol, task]) => {
+  const source = definitions.find((definition) => definition.includes('id: "' + task + '"'))
+  if (!source || !shared.includes("const shared =")) throw new Error("Missing playground source for " + task)
+  return { symbol, task, code: shared + "\n" + source }
+})
 
-export const summary = task({
-  id: "report.summary",
-  async run({ rows }: { rows: number[] }) {
-    const sum = rows.reduce((a, b) => a + b, 0)
-    return { mean: sum / rows.length }
-  },
-})`,
-  ],
-  [
-    "digest.ts",
-    "Scheduled job",
-    "定时报告",
-    `import { schedules } from "@flaretask/sdk"
-
-export const digest = schedules.task({
-  id: "daily.digest",
-  cron: { pattern: "0 9 * * *", timezone: "UTC" },
-  async run({ scheduledAt }) {
-    return { date: scheduledAt.slice(0, 10) }
-  },
-})`,
-  ],
-  [
-    "retry.ts",
-    "Retry",
-    "失败重试",
-    `import { task } from "@flaretask/sdk"
-
-export const sync = task({
-  id: "catalog.sync",
-  retry: { maxAttempts: 3 },
-  async run(_, ctx) {
-    if (ctx.attemptNumber === 1) throw Error("Busy")
-    return { synced: true }
-  },
-})`,
-  ],
-]
 export function demo(zh, showFooter = true) {
   const { t, l } = loc(zh)
-  return (
-    `<div id="playground" class="play">
-  <div class="playbar"><div class="tabs" aria-label="${t("Example task", "示例任务")}">${demos.map(([file], i) => `<button data-demo="${i}" aria-pressed="${i === 0}"><i>TS</i>${file}</button>`).join("")}</div>
-  <button id="run">${icon("Play", 14)}${t("Simulate", "模拟运行")}</button></div>
-  <div class="split">
-    <div class="source">${demos.map(([, , , src], i) => `<div data-src="${i}"${i ? " hidden" : ""}>${codeBlock(src, "ts", zh)}</div>`).join("")}</div>
-    <div class="trace"><div class="trace-title">${icon("Activity", 17)} ${t("Run trace", "运行轨迹")}<small>${t("Browser simulation", "浏览器模拟")}</small></div>
-    <div class="timeline" aria-live="polite"></div>
-    <div class="result"><span>${t("Output", "输出")}</span><code></code></div></div>
+  const copy = t("Copy run ID", "复制运行 ID")
+  const tabs = [t("Summary", "汇总"), t("Schedule", "定时"), t("Retry", "重试")]
+  const titles = [
+    t("Calculate an average", "计算平均值"),
+    t("Schedule a report", "定时生成报表"),
+    t("Retry a failed sync", "同步失败后自动重试"),
+  ]
+  return `<section id="playground" class="play" aria-label="${t("Live playground", "在线运行任务")}">
+  <div class="playbar">
+    <div class="tabs" role="group" aria-label="${t("Example task", "示例任务")}">${demos.map(({ symbol, task }, i) => `<button type="button" data-demo="${i}" data-task="${task}" data-title="${titles[i]}" aria-pressed="${i === 0}">${icon(symbol, 15)}${tabs[i]}</button>`).join("")}</div>
+    <span class="play-host">${icon("Cloud", 16)} Cloudflare Containers</span>
   </div>
- </div>` +
-    (showFooter
-      ? `<div class="play-foot"><span>${t("This simulation runs locally in your browser.", "这段模拟仅在你的浏览器中运行。")}</span><a href="${l("/examples")}">${t("Browse examples", "浏览示例")} ${icon("ArrowRight", 15)}</a></div>`
-      : "")
-  )
+  <div class="split">
+    <div class="source">${demos.map(({ code }, i) => `<div data-src="${i}"${i ? " hidden" : ""}>${codeBlock(code, "ts", zh)}</div>`).join("")}</div>
+    <div class="trace">
+      <form class="task-input" autocomplete="off">
+        <p class="trace-title">${icon("Zap", 16)} <span>${titles[0]}</span></p>
+        <p class="task-help" data-help="0"><label for="task-rows">${t("Enter 1–20 numbers separated by commas.", "输入 1–20 个数字，用逗号隔开。")}</label></p>
+        <p class="task-help" data-help="1" hidden>${t("Choose a delay. The scheduled time and completion time are shown in UTC.", "选择延迟时长，计划和完成时间均以 UTC 显示。")}</p>
+        <p class="task-help" data-help="2" hidden>${t("The first attempt throws “Busy”. FlareTask retries once after a second.", "第一次尝试会抛出 Busy 错误，FlareTask 会在 1 秒后重试一次。")}</p>
+        <div class="task-actions">
+          <input id="task-rows" type="text" spellcheck="false" maxlength="500" value="2, 3" aria-describedby="task-notice">
+          <fieldset class="task-delay" aria-label="${t("Delay before execution", "延迟执行时间")}" hidden>
+            ${[3, 5, 10].map(seconds => `<label><input type="radio" name="delay" value="${seconds}"${seconds === 5 ? " checked" : ""}><span>${seconds}${t("s", " 秒")}</span></label>`).join("")}
+          </fieldset>
+          <button id="run" type="submit" disabled>${icon("Play", 14)} <span>${t("Run task", "运行任务")}</span></button>
+        </div>
+        <p id="task-notice">${t("This runs on Cloudflare. Use sample numbers only, never private data.", "任务会在共享环境中实际执行，请勿输入隐私数据。")}</p>
+      </form>
+      <div class="run-summary">
+        <strong data-status="ready" role="status">${t("Ready", "就绪")}</strong>
+        <button type="button" data-check hidden>${icon("RefreshCw", 14)} ${t("Check again", "重新查询")}</button>
+      </div>
+      <p data-notice role="status" hidden></p>
+      <dl class="run-meta">
+        <div><dt>${t("Run ID", "运行 ID")}</dt><dd><code data-run-id>—</code><button type="button" data-copy-id aria-label="${copy}" title="${copy}" hidden>${icon("Copy", 14)}</button></dd></div>
+        <div><dt>${t("Attempts", "尝试次数")}</dt><dd data-attempts>—</dd></div>
+        <div hidden><dt>${t("Scheduled · UTC", "计划时间 · UTC")}</dt><dd data-scheduled-utc></dd></div>
+        <div hidden><dt>${t("Finished · UTC", "完成时间 · UTC")}</dt><dd data-finished-utc></dd></div>
+        <div><dt>${t("Elapsed incl. queue", "总耗时（含排队）")}</dt><dd data-elapsed>—</dd></div>
+      </dl>
+      <div class="result"><span>${icon("Braces", 14)} ${t("Output", "返回值")}</span><pre><code data-output>—</code></pre></div>
+      <div class="run-logs"><span>${icon("Terminal", 14)} ${t("Logs", "运行日志")}</span><pre data-logs>—</pre></div>
+    </div>
+  </div>
+ </section>` + (showFooter
+    ? `<div class="play-foot"><span>${t("A cold start can take a little longer.", "首次启动容器可能需要稍等片刻。")}</span><a href="${l("/examples")}">${t("Browse examples", "浏览示例")} ${icon("ArrowRight", 15)}</a></div>`
+    : "")
 }
 export function front(zh) {
   const { t, l, doc } = loc(zh)
@@ -126,7 +128,7 @@ export function front(zh) {
  <a class="version" href="${doc("concepts")}">${cloudMark}${t("Runs entirely on Cloudflare", "全程运行在 Cloudflare 上")} ${icon("ArrowUpRight", 14)}</a>
  <h1>${t("Deploy once.", "一次发布，")}<br><em>${t("Run in parallel.", "并行执行。")}</em></h1>
  <p>${t(`Run TypeScript tasks locally without an account. Deploy to Cloudflare when you're ready. ${serviceLink("workers", "Workers")} receive requests and ${serviceLink("containers", "Containers")} run your code.`, `无需账号，在本机就能跑通 TypeScript 后台任务。部署到 Cloudflare 后，由 ${serviceLink("workers", "Workers")} 接收请求，${serviceLink("containers", "Containers")} 并行执行代码。`)}</p>
- <div class="actions"><a class="btn primary" href="${doc("quickstart")}">${t("Run locally", "在本机运行")} ${icon("ArrowRight", 18)}</a><a class="btn subtle" href="#how-it-works">${icon("Play", 16)} ${t("How it works", "工作原理")}</a></div>
+ <div class="actions"><a class="btn primary" href="#playground">${t("Try it live", "在线体验")} ${icon("ArrowRight", 18)}</a><a class="btn subtle" href="#how-it-works">${icon("Play", 16)} ${t("How it works", "工作原理")}</a></div>
  </div></section>
  ${architecture(zh)}
  <div class="wrap showcase">${demo(zh)}</div>
@@ -257,7 +259,7 @@ export function examples(zh) {
       "retry.onThrow",
     ],
   ]
-  return `<main id="main" class="wrap subpage"><div class="eyebrow">${icon("Code", 18)} ${t("Examples", "示例")}</div><h1>${t("Tasks in practice", "任务实战")}</h1><p>${t("Run a simulation in the browser, then use the guides to build your own tasks.", "在浏览器里模拟运行，再跟随指南搭建自己的任务。")}</p><div class="actions"><a class="btn subtle" href="https://github.com/flaretask/examples">${t("Try Next.js, Express or Hono", "试用 Next.js、Express 或 Hono 示例")} ${icon("ArrowUpRight", 16)}</a></div>${demo(zh, false)}<div class="samples">${items.map(([ic, title, description, id, code]) => `<a href="${doc(id)}">${icon(ic, 25)}<h3>${title} ${icon("ArrowUpRight", 17)}</h3><p>${description}</p><code>${code}</code></a>`).join("")}</div></main>`
+  return `<main id="main" class="wrap subpage"><div class="eyebrow">${icon("Code", 18)} ${t("Examples", "示例")}</div><h1>${t("Tasks in practice", "任务实战")}</h1><p>${t("Run these tasks on Cloudflare and inspect the results. Then try the examples in your own app.", "在 Cloudflare 上运行真实任务，查看结果和日志，再把示例接入你的应用。")}</p><div class="actions"><a class="btn subtle" href="https://github.com/flaretask/examples">${t("Try Next.js, Express or Hono", "试用 Next.js、Express 或 Hono 示例")} ${icon("ArrowUpRight", 16)}</a></div>${demo(zh, false)}<div class="samples">${items.map(([ic, title, description, id, code]) => `<a href="${doc(id)}">${icon(ic, 25)}<h3>${title} ${icon("ArrowUpRight", 17)}</h3><p>${description}</p><code>${code}</code></a>`).join("")}</div></main>`
 }
 export function changes(zh) {
   const { doc, t } = loc(zh)

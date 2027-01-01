@@ -17,8 +17,23 @@ for (const lang of ["", "zh/"]) {
   for (const slug of ["flaretask", "flaretask/releases", "flaretask/discussions", "examples"]) {
     assert.ok(home.includes('href="https://github.com/flaretask/' + slug + '"'), "Missing GitHub link: " + slug)
   }
-  assert.ok(read(lang + "examples.html").includes('href="https://github.com/flaretask/examples"'))
+  assert.ok(home.includes('href="#playground"'))
+  const examples = read(lang + "examples.html")
+  assert.ok(examples.includes('href="https://github.com/flaretask/examples"'))
+  for (const html of [home, examples]) {
+    const section = html.match(/<section id="playground"[\s\S]*?<\/section>/)?.[0]
+    assert.ok(section, "Missing live playground")
+    assert.deepEqual([...section.matchAll(/ data-task="([^"]+)"/g)].map(m => m[1]),
+      ["report.summary", "daily.digest", "catalog.sync"])
+    assert.match(section, /id="task-rows"/)
+    assert.match(section, /name="delay" value="5" checked/)
+    assert.match(section, /data-status="ready"/)
+    assert.doesNotMatch(section, /simulation|simulate|模拟运行|run_s\d+_[a-z0-9]+/i)
+  }
 }
+const client = read("site.js")
+assert.ok(client.includes("/api/playground/runs"))
+assert.doesNotMatch(client, /\b(?:localStorage|sessionStorage|TASK_PLATFORM_API_KEY|CLOUDFLARE_API_TOKEN)\b|run_s\d+_[a-z0-9]{12,}/)
 const headers = read("_headers")
 assert.match(headers, /^\/\*\r?\n  Cache-Control: [^\n]*\bno-transform\b/m)
 for (const ext of ["css", "js", "json", "md"]) {

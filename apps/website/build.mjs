@@ -59,7 +59,7 @@ for (const zh of [false, true]) {
   save(
     "/examples",
     t("Examples", "示例") + " · FlareTask",
-    t("Try a browser simulation and explore task recipes.", "试用浏览器模拟任务，查看实用示例。"),
+    t("Run live tasks on Cloudflare, inspect logs and explore task recipes.", "在 Cloudflare 上运行任务，查看日志和实用示例。"),
     examples(zh),
     "examples",
   )

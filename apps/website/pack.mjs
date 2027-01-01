@@ -20,6 +20,7 @@ const files = {
       "2. Check the target account with npx wrangler@4 whoami",
       "3. Publish the website with npx wrangler@4 deploy",
       "",
+      "The live task panel needs a separate /api/playground/* route. See https://github.com/flaretask/flaretask/tree/main/apps/playground",
       "Only dist/ is public. This archive does not deploy the task service or Dashboard.",
       "",
     ].join("\n"),

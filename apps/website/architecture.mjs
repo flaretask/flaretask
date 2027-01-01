@@ -265,7 +265,7 @@ function deployment(t) {
   return `<div class="flow" data-phase="ready" data-mode="managed">
     <div class="flow-head">
       <div class="flow-copy">
-        <h2 id="architecture-heading">${t("Dispatch simulation", "任务调度模拟")}</h2>
+        <h2 id="architecture-heading">${t("Dispatch diagram", "任务调度示意图")}</h2>
         <div class="flow-description">
           <p class="managed-copy">${t("Cloudflare schedules and runs every task. No servers required.", "默认由 Cloudflare 调度并执行所有任务，无需自备服务器。")}</p>
           <p class="hosted-copy">${t("Cloudflare schedules every task. Your servers run the code.", "Cloudflare 统一调度任务，由自有服务器执行代码。")}</p>
@@ -304,7 +304,7 @@ function deployment(t) {
     </div>
     <div class="simulation">
       <div class="demo-actions"><button class="run-batch" data-batch type="button" aria-describedby="architecture-heading">
-        ${icon("Play", 14)}${icon("Pause", 14)}<span>${t("Run demo", "运行演示")}</span>
+        ${icon("Play", 14)}${icon("Pause", 14)}<span>${t("Play diagram", "播放示意图")}</span>
       </button>
       <button class="reset-demo" data-reset type="button" disabled aria-describedby="architecture-heading" aria-label="${t("Reset demo", "重置演示")}" title="${t("Reset demo", "重置演示")}">${icon("RotateCcw", 15)}</button></div>
       <div class="counts" role="group" aria-label="${t("Task status", "任务状态")}">

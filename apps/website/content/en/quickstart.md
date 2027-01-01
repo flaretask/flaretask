@@ -38,7 +38,7 @@ Run one command at a time from the starter directory.
 
 The tour submits eight thumbnail calculations by default, retries a failed task once, calls the daily handler directly and cancels a running job. When `tour.review` pauses, approve or reject the draft in the Dashboard or answer the terminal prompt. In one-shot mode, the tour sends a sample approval. Try `npm run tour -- --jobs 20` to submit a larger batch. See [the Dashboard guide](./dashboard).
 
-The website diagrams simulate activity. The downloaded project runs real code on your computer. To disable automatic browser opening, use `npm run dev -- --no-open`.
+The [live playground](https://flaretask.dev/#playground) runs three fixed tasks in a shared Cloudflare deployment. Use sample numbers only. The architecture diagram illustrates how dispatch works. The downloaded project runs on your computer. To disable automatic browser opening, use `npm run dev -- --no-open`.
 
 ## Read the task
 

@@ -140,8 +140,8 @@
       })
     }
     get("[data-batch] span").textContent = {
-      ready: text("Run demo", "运行演示"),
-      running: text("Pause demo", "暂停演示"),
+      ready: text("Play diagram", "播放示意图"),
+      running: text("Pause", "暂停"),
       paused: text("Resume", "继续演示"),
     }[phase]
     const hint = get(".flow-status")

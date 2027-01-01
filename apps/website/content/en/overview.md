@@ -4,6 +4,8 @@ FlareTask runs TypeScript tasks, retries failed work and resumes workflows after
 
 ## Start with a report
 
+[Run a live task](https://flaretask.dev/#playground) before installing anything. Change the numbers, schedule a report a few seconds ahead or follow a failed attempt through its retry. The run ID, logs and output come from the shared playground. Only enter sample data.
+
 The [quickstart](./quickstart) runs `report.summary` and opens the Dashboard. To submit the same job from your server, [publish the task](./deployment) and [configure the SDK](./trigger). If the starter published it, set `TASK_PLATFORM_RELEASE_ID` to the remote release ID in `.flaretask/release.json`.
 
 ```ts
