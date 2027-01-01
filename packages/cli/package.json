@@ -26,7 +26,7 @@
   "dependencies": {
     "@flaretask/protocol": "0.2.0",
     "@flaretask/sdk": "0.2.0",
-    "esbuild": "^0.24.2",
+    "esbuild": "^0.28.2",
     "tsx": "^4.19.2",
     "@flaretask/agent": "0.2.0",
     "create-flaretask": "0.2.0"
