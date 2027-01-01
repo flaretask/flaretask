@@ -1,0 +1,36 @@
+{
+  "name": "@flaretask/local",
+  "version": "0.2.0",
+  "homepage": "https://flaretask.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flaretask/flaretask.git",
+    "directory": "packages/local"
+  },
+  "bugs": {
+    "url": "https://github.com/flaretask/flaretask/issues"
+  },
+  "description": "Run the FlareTask scheduler, storage, Dashboard and Node executor on loopback",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "flaretask-local": "./dist/index.mjs"
+  },
+  "files": [
+    "dist",
+    "examples"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "node ../../scripts/prepare-package.mjs"
+  },
+  "dependencies": {
+    "miniflare": "5.20261217.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
