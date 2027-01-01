@@ -1,32 +1,45 @@
-# FlareTask
+<p align="center"><img src="docs/assets/flaretask.svg" width="60" height="65" alt="" /></p>
+<h1 align="center">FlareTask</h1>
+<p align="center">
+  <a href="https://github.com/flaretask/flaretask/actions/workflows/ci.yml"><img src="https://github.com/flaretask/flaretask/actions/workflows/ci.yml/badge.svg?branch=main" alt="Test FlareTask" /></a>
+  <a href="https://github.com/flaretask/flaretask/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Developer_Preview-v0.2.0-ff602c" alt="Developer Preview 0.2.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-347d65" alt="MIT license" /></a>
+</p>
 
 **Run TypeScript background jobs and durable workflows on your own Cloudflare account.** Your app submits a job and gets a run ID. FlareTask schedules the work, handles retries and shows the result in a live Dashboard.
 
 Use Cloudflare Containers for execution, or connect your own machines for workloads that need a particular browser, GPU or network. The scheduler stays on Cloudflare in both modes.
 
-[Website](https://flaretask.dev) · [Your first task](apps/website/content/en/quickstart.md) · [Architecture](docs/architecture.md) · [Deploy to Cloudflare](docs/cloud-deployment.md) · [Move from Trigger.dev](apps/website/content/en/trigger-dev.md) · [中文文档](apps/website/content/zh/overview.md)
+[Website](https://flaretask.dev) · [Quickstart](https://flaretask.dev/docs/quickstart) · [Examples](https://github.com/flaretask/examples) · [Discussions](https://github.com/flaretask/flaretask/discussions) · [Architecture](docs/architecture.md) · [Deploy to Cloudflare](docs/cloud-deployment.md) · [Move from Trigger.dev](apps/website/content/en/trigger-dev.md) · [中文文档](apps/website/content/zh/overview.md)
 
 ## Run your first job
 
 Use **Node.js 24** (minimum 22.19.0) and npm. The local demo needs no account, API key or Docker. Only run code you trust.
 
-**[Downloaded the starter](https://flaretask.dev/flaretask-starter.zip)?** Open the extracted `flaretask-starter` folder and run:
+**[Download the starter ZIP](https://flaretask.dev/flaretask-starter.zip)**, extract it and open the `flaretask-starter` folder. The ZIP includes the SDK and CLI, so you can try the preview before the npm launch.
 
 ```sh
 npm install
 npm run dev
 ```
 
-**Working from this repository?** Create a separate project next to the checkout:
+<details>
+<summary>Prefer Git? Create a project next to the checkout.</summary>
 
 ```sh
+git clone https://github.com/flaretask/flaretask.git
+cd flaretask
 npm ci
 npm run create -- ../my-jobs --yes
 cd ../my-jobs
 npm run dev
 ```
 
-For a quick check without creating a permanent project, run `npm run demo` in the repository after `npm ci`. The source and ZIP paths work before publication to npm.
+For a quick check without creating a permanent project, run `npm run demo` in the repository after `npm ci`.
+
+</details>
+
+### Check your result
 
 1. Open the private Dashboard link printed by the terminal. Select **report.summary** and look for `{"count":2,"mean":"2.50"}`. The Dashboard opens automatically in an interactive terminal. Use `npm run dev -- --no-open` to skip that.
 2. Edit `trigger.ts`. Change `[2, 3]` to `[4, 8]` and save. Watch the new run return `6.00`. Watch mode republishes and submits on save, so use test inputs.
@@ -35,21 +48,34 @@ For a quick check without creating a permanent project, run `npm run demo` in th
 
 For a bigger queue, try `npm run tour -- --jobs 100`. The jobs calculate thumbnail dimensions with a concurrency limit of four. `npm run reset` archives local history under `.flaretask/`. It leaves the remote deployment alone.
 
+![FlareTask Dashboard with seven sample runs and a report waiting for approval](docs/assets/dashboard.png)
+
+*Dashboard with sample data. The run list and approval drawer are shown side by side.*
+
 ## How a run travels
+
+Your app submits jobs independently. The scheduler can dispatch several at once, up to the queue and runner limits.
 
 ```mermaid
 flowchart LR
   app["Your website or API"] -->|SDK| api
   subgraph cf["Your Cloudflare account"]
     api["Worker API + Dashboard"] --> scheduler["Scheduler · Durable Objects"]
-    api --- db["D1 · catalog and run index"]
-    scheduler -->|dispatch| managed["Cloudflare Containers"]
-    scheduler --> events["Queues · run events"] --> db
-    scheduler --- r2["R2 · code, payloads and logs"]
+    subgraph managed["Cloudflare Containers"]
+      resize["Resize image"]
+      report["Generate report"]
+      email["Send email"]
+    end
+    scheduler --> resize
+    scheduler --> report
+    scheduler --> email
+    scheduler --- storage["D1 · R2 · Queues"]
     scheduler --> pool["Runner pool"]
   end
   pool <-->|outbound WSS| runner["Optional self-hosted agents"]
 ```
+
+The API runs on [Workers](https://developers.cloudflare.com/workers/). The scheduler uses [Durable Objects](https://developers.cloudflare.com/durable-objects/) to coordinate execution in [Containers](https://developers.cloudflare.com/containers/). [D1](https://developers.cloudflare.com/d1/) indexes runs, [R2](https://developers.cloudflare.com/r2/) stores bundles and artifacts, and [Queues](https://developers.cloudflare.com/queues/) delivers run events.
 
 Deploying task code creates a **release**. Calling `trigger` creates a **run**. The scheduler selects a release and grants an execution **attempt** when capacity is free. Retries belong to the same run. Workflow waits save progress and release capacity. See [one run, step by step](docs/architecture.md).
 
@@ -101,6 +127,7 @@ When the control plane is ready, supply the four `TASK_PLATFORM_*` values from i
 
 | Start here | What you can try |
 | --- | --- |
+| [Next.js, Hono and Express](https://github.com/flaretask/examples) | Start a local API, submit a task and retrieve the result through your framework |
 | [Screenshot worker](examples/website-screenshot/README.md) | Capture an offline page with Chromium on your own runner and retrieve a PNG artifact |
 | [Next.js action](examples/nextjs-invoice/app/actions.ts) | Trigger an invoice using a type-only task import |
 | [Integration recipes](examples/integrations/README.md) | Submit webhook jobs, batch email work and review generated drafts |

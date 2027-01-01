@@ -12,6 +12,13 @@ const files = fs
 const pages = files.filter((f) => f.endsWith(".html"))
 assert.equal(pages.length, (slugs.length + 3) * 2 + 2)
 const read = (f) => fs.readFileSync("dist/" + f, "utf8")
+for (const lang of ["", "zh/"]) {
+  const home = read(lang ? "zh.html" : "index.html")
+  for (const slug of ["flaretask", "flaretask/releases", "flaretask/discussions", "examples"]) {
+    assert.ok(home.includes('href="https://github.com/flaretask/' + slug + '"'), "Missing GitHub link: " + slug)
+  }
+  assert.ok(read(lang + "examples.html").includes('href="https://github.com/flaretask/examples"'))
+}
 const headers = read("_headers")
 assert.match(headers, /^\/\*\r?\n  Cache-Control: [^\n]*\bno-transform\b/m)
 for (const ext of ["css", "js", "json", "md"]) {

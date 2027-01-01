@@ -123,6 +123,7 @@ export function shell({ zh, path, title, desc, body, kind, origin }) {
     [doc(), t("Docs", "文档"), "docs"],
     [l("/examples"), t("Examples", "示例"), "examples"],
     [l("/changelog"), t("Changelog", "更新日志"), "changelog"],
+    ["https://github.com/flaretask/flaretask", "GitHub", "github"],
   ]
   const logo = `<a class="brand" href="${home}">${fire}FlareTask</a>`
   const nav = links
@@ -162,10 +163,13 @@ ${[
     [doc("tasks"), "TypeScript SDK"],
     [doc("trigger-dev"), t("Migrate from Trigger.dev", "从 Trigger.dev 迁移")],
     [doc("http"), "HTTP API"],
+    ["https://github.com/flaretask/examples", t("Framework examples", "框架示例")],
   ],
   [
     t("Resources", "资源"),
     [doc("cli"), "CLI"],
+    ["https://github.com/flaretask/flaretask/discussions", t("Discussions", "社区讨论")],
+    ["https://github.com/flaretask/flaretask/releases", t("Releases", "版本下载")],
     [doc("troubleshooting"), t("Troubleshooting", "排查问题")],
     ["/flaretask-starter.zip", t("Download starter", "下载示例项目")],
   ],

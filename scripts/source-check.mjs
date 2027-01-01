@@ -8,6 +8,7 @@ const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8"
 const files = git("ls-files", "-co", "--exclude-standard", "-z").split("\0").filter(Boolean).sort()
 const allowedImages = new Set([
   "docs/architecture-v0.2-reference.png",
+  "docs/assets/dashboard.png",
   "examples/website-screenshot/trail-guide.png",
 ])
 const blocked = /(^|\/)(?:\.local-data|\.flaretask|\.wrangler|node_modules|\.env(?:\..*)?|\.dev\.vars.*|\.npmrc|\.netrc|\.ssh|\.aws|test-reports|CLOUDFLARE_TEST_RESOURCES\.md|wrangler\.cloud-test\.jsonc|.*\.(?:pem|key|p12|pfx|jks|kdbx|sqlite3?|db|log|tgz|zip))($|\/)/i

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased · 0.2.0 preview
+## [0.2.0 · Developer Preview](https://github.com/flaretask/flaretask/releases/tag/v0.2.0) · 2027-01-01
 
 - Run a complete local project with a Worker, scheduler, Dashboard, emulated storage and a Node executor. The website download and project generator share one template.
 - Discover typed tasks and durable workflows in the packaged SDK. The tour covers concurrent jobs, retries, cancellation and event-driven approval.

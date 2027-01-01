@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/flaretask/flaretask/discussions
+    about: Get help with your first run, deployment or migration.
+  - name: Report a security vulnerability privately
+    url: https://github.com/flaretask/flaretask/security/advisories/new
+    about: Send a confidential report to the maintainers.
+  - name: Read the developer guides
+    url: https://flaretask.dev/docs
+    about: Explore the TypeScript SDK, CLI, scheduler and Dashboard.

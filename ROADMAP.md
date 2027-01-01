@@ -2,14 +2,20 @@
 
 The current preview targets developers running trusted jobs on their own infrastructure. We prioritize the first successful run, an understandable execution path and reversible operations.
 
-## Before publishing the preview
+## Developer Preview
 
 - [x] Ship the same working TypeScript template in the website ZIP and project generator.
 - [x] Test installation from the final tarballs and ZIP. Check the Dashboard link, reload, rerun, approval and reset paths.
 - [x] Document the architecture, runner trust boundary, credential lifecycle and recovery steps.
 - [x] Verify setup, upgrade, managed smoke tests, rotation, revocation and teardown in a disposable Cloudflare deployment using a pinned image. Reconcile resource IDs. See [preview checks](docs/preview-checks.md).
+- [x] Exercise first-run and package installation on Ubuntu, Windows and macOS with Node 22 and 24.
+- [x] Provide [Next.js, Hono and Express examples](https://github.com/flaretask/examples) and a [private reporting channel](https://github.com/flaretask/flaretask/security/advisories/new).
+
+## Before the npm launch
+
 - [ ] Verify the default Docker build and push path in a disposable installation and reconcile actual Cloudflare charges.
-- [ ] Run the OS and Node CI matrix on the intended repository, confirm npm ownership and package names, configure publishing and private reporting, and review the public source archive.
+- [ ] Confirm npm ownership of all seven packages and configure trusted publishing.
+- [ ] Install the published packages in a clean directory and recheck the starter, examples and documentation.
 
 ## Before recommending production use
 

@@ -2,7 +2,7 @@
 
 ## Reporting
 
-Please report suspected vulnerabilities privately to a maintainer through the repository's **Security → Report a vulnerability** option when available, or use a private channel with the project owner. Do not post credentials, private deployment records, payloads or a working exploit in a public issue. Include the affected revision, impact, prerequisites, sanitized evidence and steps to reproduce in an isolated local environment. Security triage currently targets the latest development line. Maintainers should enable private reporting and test the contact path before public launch.
+[Report a vulnerability privately](https://github.com/flaretask/flaretask/security/advisories/new) through GitHub Security Advisories. Do not post credentials, private deployment records, payloads or a working exploit in a public issue. Include the affected revision, impact, prerequisites, sanitized evidence and steps to reproduce in an isolated local environment. Security triage currently targets the latest development line.
 
 ## Supported deployment model
 
