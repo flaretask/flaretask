@@ -86,7 +86,7 @@ const controller = pixel(
 )
 
 // Three independent managed slots. The two faces and stepped edges share a pixel grid.
-const box = (x, y) => `<g class="container-slot" transform="translate(${x} ${y})">
+const boxArt = `
   <path fill="#322e57" d="M0 8h3V6h4V4h4V2h4V0h4v2h4v2h4v2h4v2h3v19h-4v2h-4v2h-4v2h-4v2h-3v-2h-4v-2H7v-2H3v-2H0z"/>
   <path fill="#c0bafa" d="M0 8h3V6h4V4h4V2h4V0h4v2h4v2h4v2h4v2h3v2h-4v2h-4v2h-4v2h-4v2h-3v-2h-4v-2H7v-2H3v-2H0z"/>
   <path fill="#ebe6ff" d="M0 8h3V6h4V4h4V2h4V0h4v2h-3v2h-4v2H8v2H4v2H0z"/>
@@ -97,7 +97,9 @@ const box = (x, y) => `<g class="container-slot" transform="translate(${x} ${y})
   <path fill="#38396c" d="M20 19h3v-2h4v-2h4v9h-4v2h-4v2h-3z"/>
   <path fill="#7779c3" d="M25 17h1v10h-1zM20 26h3v1h-3zM28 22h3v1h-3z"/>
   <path class="flow-led" fill="#73efc3" d="M21 20h2v3h-2zM28 17h2v3h-2z"/>
-  <path fill="#8e88cb" d="M8 7h3v2h4v2h4v2h-4v-1h-3v-2H8zM15 4h4v2h4v2h2v2h-4V8h-4V6h-2z"/></g>`
+  <path fill="#8e88cb" d="M8 7h3v2h4v2h4v2h-4v-1h-3v-2H8zM15 4h4v2h4v2h2v2h-4V8h-4V6h-2z"/>`
+export const containerMark = pixel(34, 35, boxArt, "container-mark")
+const box = (x, y) => `<g class="container-slot" transform="translate(${x} ${y})">${boxArt}</g>`
 const containers = pixel(
   72,
   63,

@@ -1390,15 +1390,19 @@
 }
 .hero .service-link > span {
   display: inline;
-  text-decoration: underline;
-  text-underline-offset: 4px;
-  text-decoration-color: #ffa475aa;
+  color: #f5f4fc;
+  font-weight: 555;
+  letter-spacing: -0.014em;
   vertical-align: baseline;
 }
-.hero .service-link:hover > span {
-  color: #ffcaac;
+.hero .service-link:is(:hover, :focus-visible) > span {
+  text-decoration: none;
+  color: #ffb37f;
 }
-.hero .service-link svg {
+.hero .hero-containers:is(:hover, :focus-visible) > span {
+  color: #d1c6ff;
+}
+.hero .service-link > span svg {
   display: none;
 }
 .service-guide {

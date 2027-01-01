@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { icon, loc, codeBlock, pages, article, esc, slugs, fire } from "./theme.mjs"
-import { architecture, cloudMark, serviceLink } from "./architecture.mjs"
+import { architecture, cloudMark, containerMark, serviceLink } from "./architecture.mjs"
 
 const createProject = "npm create flaretask@latest my-jobs"
 export const quickstartCommands = createProject + "\ncd my-jobs\nnpm run dev"
@@ -137,9 +137,17 @@ export function front(zh) {
   ]
   return `<main id="main">
  <section class="hero"><img class="sky" fetchpriority="high" alt="" src="/dusk.png" width="640" height="288"><div class="wrap hero-in">
- <a class="version" href="#how-it-works">${cloudMark}${t("Runs entirely on Cloudflare", "全程运行在 Cloudflare 上")} ${icon("ArrowDown", 14)}</a>
- <h1>${t("Deploy once.", "一次发布，")}<br><em>${t("Run in parallel.", "并行执行。")}</em></h1>
- <p>${t(`Run TypeScript jobs locally without an account. Deploy to Cloudflare, where ${serviceLink("workers", "Workers")} schedule your tasks and ${serviceLink("containers", "Containers")} run them in parallel.`, `无需账号，在本机就能运行 TypeScript 后台任务。部署到 Cloudflare 后，由 ${serviceLink("workers", "Workers")} 调度任务，${serviceLink("containers", "Containers")} 并行执行。`)}</p>
+ <a class="version" href="#how-it-works">${cloudMark}${t("Open-source background jobs for TypeScript", "开源 TypeScript 后台任务平台")} ${icon("ArrowDown", 14)}</a>
+ <h1>${t("You write the tasks.", "你来写任务，")}<br><em>${t("Cloudflare runs them.", "Cloudflare 来运行。")}</em></h1>
+ <p>
+   <span>${serviceLink("workers", "Cloudflare Workers", "hero-workers", cloudMark)}${t(" schedule them.", " 负责任务调度。")}</span>
+   <span>${serviceLink("containers", "Cloudflare Containers", "hero-containers", containerMark)}${t(" run them in parallel.", " 并行执行任务。")}</span>
+   <span>${fire}${t("We handle retries, workflows, and monitoring.", "我们负责重试、工作流和监控。")}</span>
+ </p>
+ <strong class="hero-benefit">
+   <svg width="20" height="16" viewBox="0 0 10 8" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true"><path d="M0 3h2v1h1v1h1V4h1V3h1V2h1V1h1V0h2v2H9v1H8v1H7v1H6v1H5v1H4v1H3V7H2V6H1V5H0z"/></svg>
+   ${t("No servers to manage.", "无需管理服务器。")}
+ </strong>
  ${installLine(zh)}
  <div class="actions"><a class="btn primary" href="${doc("quickstart")}">${t("Quickstart", "快速开始")} ${icon("ArrowRight", 18)}</a><a class="btn subtle" href="#playground">${icon("Play", 16)} ${t("Try it live", "在线体验")}</a></div>
  </div></section>

@@ -299,7 +299,7 @@ kbd {
     position: absolute;
     z-index: -1;
     inset: 0;
-    background: linear-gradient(90deg, #0b0c170a, #0b0c17a6 38%, transparent 63%);
+    background: linear-gradient(90deg, #0b0c170a, #0b0c17b5 38%, #0b0c1761 54%, transparent 65%);
   }
 }
 .sky {
@@ -314,6 +314,7 @@ kbd {
   mask-image: linear-gradient(transparent, #000 9%, #000 93%, transparent);
 }
 .hero-in {
+  --hero-indent: clamp(26px, 2.27vw, 34px);
   padding: clamp(76px, 7vw, 121px) 0 clamp(118px, 11vw, 180px);
   min-height: clamp(587px, 45vw, 820px);
 }
@@ -346,7 +347,7 @@ kbd {
 }
 .hero h1 {
   margin: 25px 0 22px;
-  font-size: clamp(58px, 5.6vw, 84px);
+  font-size: clamp(54px, 5vw, 76px);
   line-height: 1.06;
   font-weight: 630;
   letter-spacing: -0.048em;
@@ -363,9 +364,45 @@ h1 em {
   font-size: clamp(17px, 1.32vw, 20px);
   color: #d1d3e0;
   line-height: 1.62;
-  max-width: min(504px, 44%);
+  max-width: 52%;
   letter-spacing: -0.01em;
   text-wrap: pretty;
+}
+.hero p > span,
+.hero-benefit {
+  display: block;
+  position: relative;
+  padding-inline-start: var(--hero-indent);
+}
+.hero p > span + span {
+  margin-top: 3px;
+}
+.hero p > span > svg,
+.hero .service-link > svg,
+.hero-benefit svg {
+  position: absolute;
+  left: calc(var(--hero-indent) * 0.36);
+  top: 0.8em;
+  transform: translate(-50%, -50%);
+  width: 0.96em;
+  height: auto;
+}
+.hero .service-link > .cloud-mark {
+  width: 1.24em;
+}
+.hero .service-link > .container-mark {
+  width: 1.12em;
+}
+.hero-benefit {
+  margin-top: 14px;
+  font-size: clamp(16px, 1.32vw, 20px);
+  font-weight: 590;
+  letter-spacing: -0.015em;
+  color: #f4f7fb;
+}
+.hero-benefit svg {
+  width: 1.06em;
+  color: #6ae4be;
 }
 .actions {
   gap: 14px;
@@ -1489,14 +1526,14 @@ dialog input {
     padding: 4px;
   }
   .hero h1 {
-    font-size: clamp(54px, 5.85vw, 72px);
+    font-size: 5.2vw;
   }
   .hero-in {
     padding: 75px 0 115px;
     min-height: 0;
   }
   .hero p {
-    max-width: 46%;
+    max-width: 52%;
     font-size: 17px;
   }
   .split {
@@ -1548,7 +1585,7 @@ dialog input {
     display: flex;
   }
   .hero h1 {
-    font-size: clamp(45px, 6vw, 58px);
+    font-size: 5.4vw;
   }
   .hero p {
     font-size: 16px;
@@ -1659,7 +1696,7 @@ dialog input {
     padding: 45px 0 clamp(240px, 50vw, 340px);
   }
   .hero h1 {
-    font-size: clamp(37px, 9.65vw, 63px);
+    font-size: min(9.1vw, 63px);
     margin: 22px 0 17px;
   }
   .hero p {
@@ -1808,7 +1845,7 @@ dialog input {
     font-size: 20px;
   }
   .hero p {
-    font-size: 15.5px;
+    font-size: min(4.02vw, 15.5px);
   }
   .hero .sky {
     object-position: 83% bottom;
@@ -1938,8 +1975,12 @@ dialog input {
   }
 }
 @media (max-width: 370px) {
-  .hero h1 {
-    font-size: 9.2vw;
+  .version {
+    gap: 5px;
+    font-size: 11px;
+  }
+  .version svg:last-child {
+    display: none;
   }
   .btn {
     padding-inline: 12px;
