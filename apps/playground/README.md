@@ -36,7 +36,14 @@ The gateway returns the recorded status, attempt count, creation time, scheduled
 5. Deploy with `PUBLIC_RUNS` disabled. Set `PLAYGROUND_KEY` as a Worker secret with Wrangler, then enable the flag with the exact value `enabled` and redeploy. Never put credentials in the public build. Use a same-origin browser request to check that the run and logs agree with the control plane. Publish the matching site after the gateway works.
 6. To pause the demo, disable `PUBLIC_RUNS` and redeploy the gateway. To retire it, remove its route, revoke its dedicated key, remove the gateway and its ticket storage, then follow the isolated deployment cleanup guide. Retain the image tag while any container still depends on it.
 
-A single SQLite Durable Object reserves quota before sending work across the service binding. The limits are 6 submissions per minute and 30 per hour per network address, plus 12 per minute and 180 per rolling day across the entire playground. The edge applies a separate burst limit. The gateway stores hashed client identifiers and request fingerprints for up to a day plus alarm scheduling time. One ticket supports up to 100 status reads spaced at least one second apart. Failed submissions consume quota. These limits do not cap the entire Cloudflare bill.
+A single SQLite Durable Object reserves quota before sending work across the service binding. Each limit uses a rolling window.
+
+| Scope | 1 minute | 1 hour | 24 hours |
+| --- | ---: | ---: | ---: |
+| Per network address | 6 | 30 | — |
+| Entire playground | 12 | — | 3,000 |
+
+Only new submissions count toward these limits, including those that fail after reservation. Replaying an existing ticket or checking a result does not consume another submission. The edge applies a separate burst limit. The gateway stores hashed client identifiers and request fingerprints for up to a day plus alarm scheduling time. One ticket supports up to 100 status reads spaced at least one second apart. These limits do not cap the entire Cloudflare bill.
 
 ## Verify
 

@@ -6,12 +6,37 @@ const origin = "https://flaretask.dev";
 const route = origin + "/api/playground/runs";
 const releaseId = "rel_playground123456789";
 const clientIp = "192.0.2.11";
+const hourMs = 60 * 60_000;
 const summary = () => ({ task: "report.summary", rows: [2, 3], requestId: crypto.randomUUID() });
 type Ticket = { runId: string; token: string; status: string };
 type Call = { method: string; path: string; auth: string | null; body?: Record<string, unknown> };
 
+// Only the quota tests load this subclass into Miniflare. Freeze the worker's
+// clock so we can cross a rolling boundary exactly, before the cleanup alarm.
+const quotaFixture = `
+let nowMs = globalThis.Date.now()
+const Date = class extends globalThis.Date { static now() { return nowMs } }
+export class QuotaPlayground extends Playground {
+  async fetch(request) {
+    if (new URL(request.url).pathname !== "/fixture") return super.fetch(request)
+    const { count, ageMs, spacingMs, ip, advanceMs = 0 } = await request.json()
+    nowMs += advanceMs
+    if (count) {
+      const client = ip ? await hash(this.env.PLAYGROUND_KEY + "/client/" + ip) : null
+      this.sql.exec(
+        "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM seq WHERE i + 1 < ?) " +
+        "INSERT INTO tickets(request_key, created, client, fingerprint, task) " +
+        "SELECT 'seed-' || i, ? + i * ?, COALESCE(?, 'client-' || i), 'seed', 'report.summary' FROM seq",
+        count, nowMs - ageMs, spacingMs, client)
+    }
+    return new Response(null, { status: 204 })
+  }
+}
+`;
+
 function gateway(options: {
   enabled?: boolean;
+  quotaFixture?: boolean;
   beforeCreate?: () => Promise<void>;
   reply?: (call: Call) => Response | undefined;
 } = {}) {
@@ -58,6 +83,8 @@ function gateway(options: {
       });
     },
   };
+  const exportName = options.quotaFixture ? "QuotaPlayground" : "Playground";
+  const source = readFileSync(new URL("../apps/playground/worker.mjs", import.meta.url), "utf8");
   const mf = new Miniflare({
     host: "127.0.0.1", port: 0, cf: false,
     workers: [{
@@ -67,12 +94,12 @@ function gateway(options: {
         manifest: {
           mainModule: "worker.mjs",
           modules: { "worker.mjs": {
-            type: "esm", contents: readFileSync(new URL("../apps/playground/worker.mjs", import.meta.url), "utf8"),
+            type: "esm", contents: source + (options.quotaFixture ? quotaFixture : ""),
           } },
         },
-        exports: { Playground: { type: "durable-object", storage: "sqlite" } },
+        exports: { [exportName]: { type: "durable-object", storage: "sqlite" } },
         env: {
-          PLAYGROUND: { type: "durable-object", worker: "playground", exportName: "Playground" },
+          PLAYGROUND: { type: "durable-object", worker: "playground", exportName },
           TASKS: tasks,
           PLAYGROUND_KEY: { type: "text", value: key },
           RELEASE_ID: { type: "text", value: releaseId },
@@ -97,7 +124,15 @@ function gateway(options: {
     expect(response.status).toBe(202);
     return await response.json() as Ticket;
   }
-  return { post, read, submit, calls, tokens, key, createdAtMs };
+  async function fixture(data: { count: number; ageMs: number; spacingMs: number; ip?: string } | { advanceMs: number }) {
+    const ns = await mf.getDurableObjectNamespace("PLAYGROUND");
+    const stub = ns.get(ns.idFromName("website"));
+    const response = await stub.fetch("https://playground.internal/fixture", {
+      method: "POST", body: JSON.stringify(data),
+    });
+    expect(response.status).toBe(204);
+  }
+  return { post, read, submit, calls, tokens, key, createdAtMs, fixture };
 }
 
 describe("Public playground gateway", () => {
@@ -263,6 +298,57 @@ describe("Public playground gateway", () => {
     }
     expect((await post(summary(), { "cf-connecting-ip": "192.0.2.12" })).status).toBe(202);
     expect(calls).toHaveLength(7);
+  });
+
+  it("accepts the 181st submission in a rolling day", async () => {
+    const { fixture, submit, calls } = gateway({ quotaFixture: true });
+    await fixture({ count: 180, ageMs: 4 * hourMs, spacingMs: 60_000 });
+    await submit(summary());
+    expect(calls).toHaveLength(1);
+  });
+
+  it("allows 3000 starts site-wide per rolling 24 hours and restores one slot at a time", async () => {
+    const { fixture, submit, post, calls } = gateway({ quotaFixture: true });
+    await fixture({ count: 2999, ageMs: 24 * hourMs - 12_500, spacingMs: 28_000 });
+    await submit(summary());
+    const retry = summary();
+    const otherIp = { "cf-connecting-ip": "192.0.2.12" };
+    const denied = await post(retry, otherIp);
+    expect(denied.status).toBe(429);
+    expect(await denied.json()).toEqual({ error: "RATE_LIMITED" });
+    expect(denied.headers.get("retry-after")).toBe("13");
+    await fixture({ advanceMs: 12_499 });
+    const early = await post(retry, otherIp);
+    expect(early.status).toBe(429);
+    expect(early.headers.get("retry-after")).toBe("1");
+    expect(calls).toHaveLength(1);
+    await fixture({ advanceMs: 1 });
+    expect((await post(retry, otherIp)).status).toBe(202);
+    const full = await post(summary());
+    expect(full.status).toBe(429);
+    expect(full.headers.get("retry-after")).toBe("28");
+    expect(calls).toHaveLength(2);
+  });
+
+  it("limits one IP to 30 starts per hour without blocking other IPs", async () => {
+    const hourly = gateway({ quotaFixture: true });
+    await hourly.fixture({ count: 29, ageMs: hourMs - 10_000, spacingMs: 120_000, ip: clientIp });
+    await hourly.submit(summary());
+    const denied = await hourly.post(summary());
+    expect(denied.status).toBe(429);
+    expect(denied.headers.get("retry-after")).toBe("10");
+    expect((await hourly.post(summary(), { "cf-connecting-ip": "192.0.2.12" })).status).toBe(202);
+    expect(hourly.calls).toHaveLength(2);
+  });
+
+  it("limits all IPs combined to 12 starts per minute", async () => {
+    const minute = gateway({ quotaFixture: true });
+    await minute.fixture({ count: 11, ageMs: 55_000, spacingMs: 5_000 });
+    await minute.submit(summary());
+    const blocked = await minute.post(summary(), { "cf-connecting-ip": "192.0.2.12" });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("retry-after")).toBe("5");
+    expect(minute.calls).toHaveLength(1);
   });
 
   it("fails closed without dispatching when public runs are disabled", async () => {

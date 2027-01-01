@@ -8,6 +8,12 @@ const terminal = new Set(["succeeded", "failed", "cancelled"])
 const statuses = new Set(["waiting_release", "scheduled", "queued", "leased", "running", "waiting", "retry_wait", "cancelling", ...terminal])
 const minute = 60_000
 const day = 1440 * minute
+const submissionLimits = [
+  { window: minute, cap: 6, personal: true },
+  { window: minute, cap: 12, personal: false },
+  { window: 60 * minute, cap: 30, personal: true },
+  { window: day, cap: 3_000, personal: false },
+]
 const readTTL = 10 * minute
 const maxBody = 1024
 const encode = value => new TextEncoder().encode(value)
@@ -126,6 +132,8 @@ export class Playground {
       fingerprint TEXT NOT NULL, task TEXT NOT NULL, run TEXT UNIQUE,
       token TEXT, access TEXT, initial TEXT, reads INTEGER DEFAULT 0, last_read INTEGER DEFAULT 0
     )`)
+    this.sql.exec("CREATE INDEX IF NOT EXISTS tickets_created ON tickets(created)")
+    this.sql.exec("CREATE INDEX IF NOT EXISTS tickets_client_created ON tickets(client, created)")
   }
 
   async fetch(request) {
@@ -167,11 +175,15 @@ export class Playground {
       }
       return json({ runId: previous.run, token: previous.token, status: previous.initial }, 202)
     }
-    for (const [window, cap, personal] of [[minute, 6, true], [minute, 12, false], [60 * minute, 30, true], [day, 180, false]]) {
-      const { n, oldest } = this.sql.exec(
-        "SELECT COUNT(*) AS n, MIN(created) AS oldest FROM tickets WHERE created > ? AND (? = 0 OR client = ?)",
-        now - window, Number(personal), client).one()
-      if (n >= cap) return limited(Math.ceil((oldest + window - now) / 1000))
+    for (const { window, cap, personal } of submissionLimits) {
+      // The cap-th newest reservation determines when a slot opens. Stop there
+      // so short windows don't scan a full day of tickets on every submission.
+      const cutoff = now - window
+      const matches = personal
+        ? this.sql.exec("SELECT created FROM tickets WHERE client = ? AND created > ? ORDER BY created DESC LIMIT 1 OFFSET ?", client, cutoff, cap - 1)
+        : this.sql.exec("SELECT created FROM tickets WHERE created > ? ORDER BY created DESC LIMIT 1 OFFSET ?", cutoff, cap - 1)
+      const [blocking] = matches.toArray()
+      if (blocking) return limited(Math.ceil((blocking.created - cutoff) / 1000))
     }
     this.sql.exec("INSERT INTO tickets(request_key,created,client,fingerprint,task) VALUES(?,?,?,?,?)",
       key, now, client, fingerprint, task)
