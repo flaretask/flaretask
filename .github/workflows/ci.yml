@@ -1,0 +1,54 @@
+name: Test FlareTask
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+env:
+  WRANGLER_SEND_METRICS: "false"
+jobs:
+  first-run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:first-run
+      - run: npm run test:packages
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check:source
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test -- --maxWorkers=4
+      - run: npm run test:integrations
+      - run: npm run site:pack
+      - run: npm run pack:source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flaretask-preview
+          path: |
+            dist/FlareTask-source-*.zip
+            dist/FlareTask-website.zip
+            apps/website/dist/flaretask-starter.zip
+          if-no-files-found: error

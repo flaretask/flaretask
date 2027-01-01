@@ -1,0 +1,63 @@
+name: Prepare and publish packages
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type the selected version tag to publish, or leave blank for a dry run
+        required: false
+        type: string
+permissions:
+  contents: read
+env:
+  WRANGLER_SEND_METRICS: "false"
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check:release
+      - name: Check selected version
+        if: inputs.confirm != ''
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          test "$GITHUB_REF_NAME" = "$CONFIRM"
+          test "$CONFIRM" = "v$(node -p "require('./package.json').version")"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-packages
+          path: dist/npm/*/*.tgz
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag' && inputs.confirm == github.ref_name
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-packages
+          path: release
+      - name: Publish exact verified archives using npm trusted publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          for pkg in flaretask-protocol flaretask-sdk flaretask-runtime-supervisor flaretask-agent flaretask-local create-flaretask flaretask-cli; do
+            npm publish "release/$version/$pkg-$version.tgz" --access public --provenance --ignore-scripts
+          done

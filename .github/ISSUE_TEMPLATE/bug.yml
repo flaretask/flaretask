@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a reproducible problem. Report security issues privately.
+title: "[Bug] "
+body:
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest trusted example. Remove tokens, private links, payloads and identifiers.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: FlareTask version, OS, Node and npm versions
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Execution environment
+      options:
+        - Local starter
+        - Cloudflare Containers
+        - Self-hosted agent
+        - Development runner
+        - Website or documentation

@@ -1,0 +1,15 @@
+name: Feature request
+description: Tell us about a task you want to run.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What do you want to achieve?
+      description: Explain the workload, current workaround and what a successful outcome looks like.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Suggested API or user experience
+      description: Use sample data and omit credentials.
