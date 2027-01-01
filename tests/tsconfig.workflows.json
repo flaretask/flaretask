@@ -1,0 +1,19 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "types": ["node", "@cloudflare/workers-types"],
+    "noEmit": true
+  },
+  "include": [
+    "workflow-*.test.ts",
+    "managed-*.test.ts",
+    "../scripts/workflow-cloud-probe.ts",
+    "../scripts/managed-capacity-probe.ts",
+    "fixtures/workflow/**/*.ts",
+    "scheduler-boundaries.test.ts",
+    "scheduler-storage.test.ts",
+    "api-boundaries.test.ts",
+    "console-dashboard.test.ts"
+  ]
+}

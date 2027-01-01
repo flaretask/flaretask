@@ -1,0 +1,17 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "types": ["node", "@cloudflare/workers-types"],
+    "noEmit": true,
+    "paths": { "@/*": ["../examples/nextjs-invoice/*"] }
+  },
+  "include": [
+    "../packages/local/examples/*.ts",
+    "../scripts/local-load.ts",
+    "../scripts/local-soak.ts",
+    "../examples/integrations/**/*.ts",
+    "../examples/website-screenshot/**/*.ts",
+    "cli-operations.test.ts"
+  ]
+}
