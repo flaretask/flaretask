@@ -1,5 +1,7 @@
 # Prepare a FlareTask release
 
+The seven public packages launched at `0.2.0`. For installation, see the [quickstart](https://flaretask.dev/docs/quickstart). This guide covers subsequent releases and first publication of any new package names.
+
 A GitHub preview, a push, a version tag and a release dry run leave npm unchanged. Keep the GitHub repository variable `NPM_PUBLISH_ENABLED` unset for previews. The only automated publication path is a manually dispatched [release workflow](../.github/workflows/release.yml) with a reviewed tag and an approved `npm-release` environment.
 
 ## Check the candidate locally
@@ -42,7 +44,7 @@ The last step of `npm run check:release` runs `npm run pack:preview`. It verifie
 - `FlareTask-website.zip` contains the standalone documentation site and a generic Worker configuration.
 - `SHA256SUMS.txt` lists the hashes of those four downloads. Verify with `sha256sum -c SHA256SUMS.txt` in a directory containing all five files.
 
-When testing the package ZIP manually, follow the [local runtime note](../packages/local/README.md) for the root `ws` override. The starter and the package test include it. Recheck Miniflare's dependency pin before publishing to npm.
+When testing the package ZIP manually, follow the [local runtime note](../packages/local/README.md) for the root `ws` override. The starter and the package test include it. Recheck Miniflare's dependency pin before each release.
 
 Compare the published starter digest to the website download and update the pin in [the examples](https://github.com/flaretask/examples). Verify a fresh clone using `npm ci`, `npm run setup` and `npm test` there.
 
@@ -52,10 +54,10 @@ In GitHub Actions, select **Prepare and publish packages** and choose **Run work
 
 Before a public release, check all six OS and Node combinations in CI, the screenshot example, a disposable Cloudflare deployment, upgrade, rollback and cleanup. Keep account identifiers, resource receipts and cost records private. A preview can ship the website and downloadable starter independently of npm.
 
-## Establish ownership before the first npm release
+## Check ownership and configure trusted publishing
 
-1. Confirm that [the repository](https://github.com/flaretask/flaretask) is public, enable private security reporting and protect release tags against replacement. Confirm publishing rights for all six names under the `@flaretask` organization and the separate unscoped `create-flaretask` name. A registry 404 cannot prove a name is available or reserved.
-2. If npm has no package settings for a name yet, follow the organization's reviewed first-publication procedure with two-factor authentication. Review npm's [scoped package instructions](https://docs.npmjs.com/creating-and-publishing-scoped-public-packages/) and [unscoped package instructions](https://docs.npmjs.com/creating-and-publishing-unscoped-public-packages/). Use only approved artifacts in dependency order. A manual first publication makes that version public and immutable. Record its integrity. The automated workflow stops before any npm write if a package is missing. It cannot create an organization, claim names or configure trust.
+1. Confirm that [the repository](https://github.com/flaretask/flaretask) is public, enable private security reporting and protect release tags against replacement. Confirm publishing rights for all six names under the `@flaretask` npm scope and the separate unscoped `create-flaretask` name. A registry 404 cannot prove a name is available or reserved.
+2. For a new name, follow npm's [scoped](https://docs.npmjs.com/creating-and-publishing-scoped-public-packages/) or [unscoped](https://docs.npmjs.com/creating-and-publishing-unscoped-public-packages/) publication instructions with two-factor authentication. Use only approved artifacts in dependency order. For [staged publishing](https://docs.npmjs.com/staged-publishing/), wait for validation and approve the reviewed version. A `0.0.0-stage` placeholder is insufficient. Verify the public tarball and its integrity before releasing dependent packages. The automated workflow stops before any npm write if a package is missing. It cannot claim names or configure trust.
 3. Create the [GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) `npm-release`. Allow only reviewed version tags, disable administrator bypass and add at least one individual **User** as a required reviewer. For a single maintainer, leave **Prevent self-review** off so the designated maintainer can approve a separate deployment step. The workflow checks the [environment rules](https://docs.github.com/en/rest/deployments/environments#get-an-environment) and [approval history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run) with the run's read-only Actions permission. Missing rules, team-only reviewers, failed API reads or no matching approval block publication.
 4. Configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) separately on each package. Choose GitHub Actions, owner `flaretask`, repository `flaretask`, workflow filename `release.yml` and environment `npm-release`. Allow direct publishing. Use a GitHub-hosted runner with npm 11.5.1 or newer. Configure trust close to the release because npm expires an unvalidated new configuration after two days. Do not add npm tokens to this workflow.
 5. Once ownership, approval rules and trusted publishing are ready, set the repository **Actions variable** `NPM_PUBLISH_ENABLED` to the exact value `true` for the release window. Creating the variable does not start a release.
@@ -70,4 +72,4 @@ The publication job downloads only that attempt's artifact. It rechecks the mani
 
 - Publication across seven packages is not atomic. If a run stops halfway, compare registry integrity values with the reviewed manifest. Inspect the cause and dispatch a fresh run against the same protected tag. Recheck the candidate before approval. A conflicting immutable version requires a new patch release.
 - After a release, unset `NPM_PUBLISH_ENABLED`. Confirm all seven versions, public access, provenance and `latest` tags in the registry. A matching existing version is skipped without changing its tags.
-- From an unrelated empty directory, exercise `npm create flaretask@latest` and the generated project's local demo. Confirm the CLI, documentation, release notes and website download before announcing availability.
+- Run the [public registry checks](testing.md#website-and-starter) for `npm create flaretask@latest my-jobs` and a separate installation of the full CLI. Confirm the documentation, release notes and website download before announcing availability.

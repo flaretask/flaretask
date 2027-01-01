@@ -171,7 +171,8 @@ ${[
     ["https://github.com/flaretask/flaretask/discussions", t("Discussions", "社区讨论")],
     ["https://github.com/flaretask/flaretask/releases", t("Releases", "版本下载")],
     [doc("troubleshooting"), t("Troubleshooting", "排查问题")],
-    ["/flaretask-starter.zip", t("Download starter", "下载示例项目")],
+    ["https://www.npmjs.com/package/create-flaretask", t("Starter on npm", "npm 入门项目")],
+    ["/flaretask-starter.zip", t("Download ZIP", "下载 ZIP")],
   ],
 ]
   .map(

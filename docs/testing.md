@@ -40,9 +40,32 @@ npm run site:pack
 npm run site:dev
 ```
 
-With the local site running on port 8790, run `npm -w @flaretask/website run test:ui` from another terminal. The browser checks 50 English and Chinese pages at two viewport sizes and covers search, navigation, language switching, copy, simulated examples, download and missing routes. The packaging command checks internal links and generated files and runs Wrangler in dry-run mode.
+With the local site running on port 8790, run `npm -w @flaretask/website run test:ui` from another terminal. The browser checks English and Chinese pages at two viewport sizes and covers search, navigation, language switching, copy, the playground, downloads and missing routes. Playwright intercepts playground requests for these tests. The packaging command checks internal links and generated files and runs Wrangler in dry-run mode.
 
-To verify the starter, extract `apps/website/dist/flaretask-starter.zip` into a fresh directory. Inside `flaretask-starter`, run `npm install`, `npm run typecheck`, `npm run scan` and `npm run build`. Expect a single task named `report.summary` and separate code and dependency archives.
+To check the **published starter**, use a fresh directory outside the repository with no local FlareTask dependencies.
+
+```sh
+npm create --yes flaretask@latest my-jobs -- --yes
+cd my-jobs
+npm run typecheck
+npm run demo
+npm run tour -- --once
+```
+
+Expect a `report.summary` mean of `2.50` and a completed approval. To check the website ZIP, extract `apps/website/dist/flaretask-starter.zip`, run `npm install` in `flaretask-starter` and repeat the three `npm run` commands. In either project, `npm run scan` lists `report.summary` and the tour tasks. `npm run build` creates separate code and dependency archives.
+
+Check the **published packages** in a second, empty directory. The generated project uses bundled packages, so a successful starter alone does not verify the full CLI. Install the CLI, SDK and local runtime together with the [local runtime override](../packages/local/README.md). The CLI pulls in the other four packages.
+
+```sh
+npm init -y
+npm pkg set overrides.ws=8.23.4
+npm install @flaretask/sdk @flaretask/cli @flaretask/local
+npm exec -- flaretask doctor --cwd ../my-jobs
+npm exec -- flaretask build --cwd ../my-jobs
+npm exec -- flaretask dev --cwd ../my-jobs --once
+```
+
+These commands assume the second folder is a sibling of `my-jobs`. Verify that all seven versions and integrity values in `package-lock.json` match the reviewed [release manifest](releasing.md#check-the-candidate-locally). The last command should print the same mean of `2.50`.
 
 ## Remaining release checks
 

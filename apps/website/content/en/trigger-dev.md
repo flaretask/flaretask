@@ -4,7 +4,7 @@ Start with one job whose output you can compare without sending messages, chargi
 
 ## Run a reference case
 
-Use the [TypeScript starter](./quickstart) first. It contains the SDK and local execution environment. Run `npm run dev` to execute `report.summary`, then open the Dashboard link from the terminal. For rows `[2, 3]`, verify that the mean is `"2.50"`.
+Follow the [quickstart](./quickstart) to create a separate TypeScript project with `npm create flaretask@latest my-jobs`. Run `npm run dev` inside `my-jobs`, then open the Dashboard link from the terminal. For `report.summary` with rows `[2, 3]`, verify that the mean is `"2.50"`.
 
 List the old task's ID, input schema, output, time limit, retry policy, queue, secrets, schedules and callers. Identify any steps that send external requests. Move the calculation into a plain TypeScript function so you can test both handlers against the same inputs.
 

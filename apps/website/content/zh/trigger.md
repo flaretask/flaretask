@@ -4,13 +4,13 @@
 
 ## 在已有应用使用 SDK
 
-[入门项目](./quickstart)通过 npm 工作区提供 SDK。若要在独立的 Node.js 服务端项目试用，将解压的入门项目放在该项目的同级目录，先在入门项目中完成 `npm install`，再在服务端项目目录运行以下命令。
+[入门项目](./quickstart)已包含 SDK。在已有的 Node.js 应用中，请进入服务端目录，将 [@flaretask/sdk](https://www.npmjs.com/package/@flaretask/sdk) 安装为运行时依赖。
 
 ```sh
-npm install ../flaretask-starter/packages/protocol ../flaretask-starter/packages/sdk
+npm install @flaretask/sdk
 ```
 
-这是本地文件依赖，构建环境也要能访问这两个目录。将任务类型复制或共享给服务端项目，调整相对导入路径。下文示例假设应用中有 `workers/report.ts`。
+SDK 会自动安装所需的协议包。如果只需提交任务，安装 SDK 即可。要在同一项目中构建和发布任务，请把[完整版 CLI](./cli) 加入开发依赖。下文示例从 `workers/report.ts` 导入任务类型。如果任务在另一个项目中，请共享类型并调整导入路径。
 
 ## 从服务端提交
 

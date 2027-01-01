@@ -4,9 +4,25 @@ FlareTask 可以运行 TypeScript 任务、重试失败的工作，并在定时�
 
 ## 从一份报告开始
 
-[在线运行真实任务](https://flaretask.dev/zh#playground)，无需安装。修改输入数字、延迟几秒生成报告，或观察首次失败后的自动重试。运行 ID、日志和结果均来自共享环境，请仅输入示例数据。
+请准备 npm 和 Node.js 24（最低 22.19.0），在选择模板时使用默认的 `tour`。
 
-[快速开始](./quickstart)将运行 `report.summary` 并打开控制台。想从自己的服务端提交相同任务，请先[发布任务](./deployment)并[配置 SDK](./trigger)。如果由入门项目发布，请将 `TASK_PLATFORM_RELEASE_ID` 设为 `.flaretask/release.json` 中的远端版本编号。
+```sh
+npm create flaretask@latest my-jobs
+cd my-jobs
+npm run dev
+```
+
+打开终端给出的控制台链接，按[快速开始](./quickstart)修改 `report.summary` 的输入并查看新的结果。也可以[在浏览器中运行真实任务](https://flaretask.dev/zh#playground)。在线体验使用共享环境，请仅输入示例数据。
+
+## 在已有应用中触发任务
+
+在服务端项目中安装 [SDK](https://www.npmjs.com/package/@flaretask/sdk)。
+
+```sh
+npm install @flaretask/sdk
+```
+
+[发布任务](./deployment)后，用控制面地址和项目密钥[配置 SDK](./trigger)。如果由入门项目发布，请将 `TASK_PLATFORM_RELEASE_ID` 设为 `.flaretask/release.json` 中的远端版本编号。
 
 ```ts
 import { tasks } from "@flaretask/sdk"

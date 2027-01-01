@@ -8,6 +8,8 @@ These checks used Windows, Node.js 24.16.0 and npm 11.13.0. We also ran the down
 - From the downloaded project, the report returned a count of 2 and mean of 2.50. Editing the input returned 6.00, rerunning the original retained 2.50 and a new payload on the current default returned 25.00. Restart restored the original result. Reset archived local history and preserved the remote release pointer.
 - The tour completed on Node 22 and 24. An external rejection resumed the interactive approval without a second terminal decision. The daily handler in the tour was invoked directly.
 - The seven npm tarballs installed together outside the workspace. Both starter templates, the full CLI and local executor were exercised. These were locally built candidates.
+- After publication, all seven packages resolved to `0.2.0` under `latest`. Each public tarball matched the release manifest's SHA-512 integrity value. Using a fresh cache and no registry credentials, `npm create flaretask@latest my-jobs` produced a project that passed type checking, returned `2.50` from the demo and completed the workflow tour.
+- In a separate project we installed the published SDK, CLI and local runtime. The public SDK imports, CLI `doctor`, `build`, `dev --once` and local demo all passed. The [registry checks](testing.md#website-and-starter) cover both paths because the starter bundles its own SDK and CLI.
 - The screenshot example ran in a self-hosted agent connected to a local control plane. Chromium rendered a fixed offline page, and the downloaded PNG measured 1280 × 800. The [integration recipes](../examples/integrations/README.md) use local substitutes for external services.
 
 ## Disposable Cloudflare deployment

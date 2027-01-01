@@ -24,7 +24,7 @@ TypeScript 可以检查调用方传入的 `rows`。如果数据来自项目外�
 
 ## 用 Zod 校验输入
 
-在同一文件中加入下面的定义。这个示例使用 Zod 3 的同步校验，给省略 `decimals` 的请求补上默认值。把 `zod` 声明为任务项目的直接依赖。
+在同一文件中加入下面的定义。这个示例会同步校验输入，给省略 `decimals` 的请求补上默认值。入门项目包含 Zod 4。请在已有任务项目中把 `zod` 声明为直接依赖，SDK 同时支持 Zod 3 和 4。
 
 ```ts
 import { schemaTask } from "@flaretask/sdk"

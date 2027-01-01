@@ -4,7 +4,7 @@ Each release has a manifest. New runs can use the environment default or select 
 
 ## Provision a Cloudflare environment from source
 
-Skip this step if you already have a control plane. For a local trial, use [the starter](./quickstart). For a cloud installation, use the full repository. Run `npm ci` and `npm run build` at the root, then preview a deployment with a unique name.
+Skip this step if you already have a control plane. For a local trial, use [the starter](./quickstart). To provision Cloudflare resources, use the `cloud` script in the [source repository](https://github.com/flaretask/flaretask). Run `npm ci` and `npm run build` at the root, then preview a deployment with a unique name.
 
 ```sh
 node scripts/cloud.mjs plan --name report-lab --cap 1
@@ -33,15 +33,17 @@ An upgrade requires the same confirmation as setup. A destroy operation requires
 
 Set `TASK_PLATFORM_API_URL`, `TASK_PLATFORM_API_KEY`, `TASK_PLATFORM_PROJECT_ID` and `TASK_PLATFORM_ENV` on the server or in CI. The API key determines the destination project and environment. Keep the manifest fields consistent with that key. Build only trusted source code.
 
+In an existing app with the [full CLI](./cli) installed, run the following commands from the task project root. Publishing a new release can switch the environment default.
+
 ```sh
-flaretask scan
-flaretask build --out ./build-preview
-flaretask deploy
+npm exec -- flaretask scan
+npm exec -- flaretask build --out ./build-preview
+npm exec -- flaretask deploy
 ```
 
-The following behavior applies to the full [CLI](./cli). The starter's `npm run deploy` explicitly preserves the existing default release and does not activate new schedules.
+In a [generated starter](./quickstart), `npm run deploy` uses the bundled CLI. It preserves the existing default release and does not activate new schedules.
 
-After a local build, `deploy` looks up releases by `taskContentHash`. A `ready` match returns `reusedExisting: true` and skips uploads and the default switch. Otherwise, the CLI uploads the code and dependency archives. The control plane checks SHA-256, registers a `ready` release, sets it as the default and syncs schedules.
+After a local build, the full CLI looks up releases by `taskContentHash`. A `ready` match returns `reusedExisting: true` and skips uploads and the default switch. Otherwise, the CLI uploads the code and dependency archives. The control plane checks SHA-256, registers a `ready` release, sets it as the default and syncs schedules.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \

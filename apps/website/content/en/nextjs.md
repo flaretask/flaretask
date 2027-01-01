@@ -4,6 +4,12 @@ Submit `report.summary` from a Server Action and return its run ID while the rep
 
 ## Prepare the project
 
+Install the [server SDK](./trigger) and Zod in the Next.js application. The report example imports Zod to validate its input.
+
+```sh
+npm install @flaretask/sdk zod@4
+```
+
 Create `workers/report.ts` with the [summary task](./tasks) and publish it to the target environment. Set `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` in the Next.js server environment. Keep both variables server-side and never use a `NEXT_PUBLIC_` prefix for the key. If you deployed from the starter, also set `TASK_PLATFORM_RELEASE_ID` to the remote release ID saved in `.flaretask/release.json`.
 
 This example uses your application's data access layer in `lib/reports.ts`. Provide two functions before wiring the action into a page.

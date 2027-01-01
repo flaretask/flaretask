@@ -12,12 +12,18 @@ const files = fs
 const pages = files.filter((f) => f.endsWith(".html"))
 assert.equal(pages.length, (slugs.length + 3) * 2 + 2)
 const read = (f) => fs.readFileSync("dist/" + f, "utf8")
+const create = "npm create flaretask@latest my-jobs"
+const quickstart = [create, "cd my-jobs", "npm run dev"].join("\n")
+assert.ok(read("llms.txt").includes(create))
 for (const lang of ["", "zh/"]) {
   const home = read(lang ? "zh.html" : "index.html")
   for (const slug of ["flaretask", "flaretask/releases", "flaretask/discussions", "examples"]) {
     assert.ok(home.includes('href="https://github.com/flaretask/' + slug + '"'), "Missing GitHub link: " + slug)
   }
   assert.ok(home.includes('href="#playground"'))
+  assert.ok(home.includes("<code>" + create + "</code>"))
+  assert.ok(home.includes('href="https://www.npmjs.com/package/create-flaretask"'))
+  assert.ok(home.includes('href="/flaretask-starter.zip" download'))
   const examples = read(lang + "examples.html")
   assert.ok(examples.includes('href="https://github.com/flaretask/examples"'))
   for (const html of [home, examples]) {
@@ -70,11 +76,18 @@ for (const file of pages) {
 for (const lang of ["en", "zh"]) {
   const docs = lang === "zh" ? "zh/docs/" : "docs/"
   const guide = read(docs + "quickstart.md")
+  for (const file of ["quickstart.md", "overview.md"]) {
+    const first = read(docs + file).match(/```sh\n([\s\S]+?)\n```/)
+    assert.equal(first?.[1], quickstart, docs + file + " must lead with the npm quickstart")
+  }
+  assert.ok(read(docs + "cli.md").includes("npm install --save-dev @flaretask/cli"))
+  assert.ok(read(docs + "overview.md").includes("npm install @flaretask/sdk"))
   assert.match(guide, /npm install\s+npm run dev/)
   for (const term of ["npm run demo", "npm run tour", "2.50", "/flaretask-starter.zip", "./trigger-dev.md"])
     assert.ok(guide.includes(term), docs + "quickstart missing " + term)
   assert.match(read(docs + "trigger-dev.md"), /Trigger\.dev/)
   const data = JSON.parse(read("search-" + lang + ".json"))
+  assert.ok(data.some(item => item.url.includes("/docs/quickstart") && item.text.includes(create)))
   assert.equal(data.filter((x) => !x.heading).length, slugs.length)
   for (const item of data) checkLink("index.html", item.url)
 }

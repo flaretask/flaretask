@@ -4,11 +4,23 @@ FlareTask CLI 可以扫描、构建、发布任务，连接本地开发机，以
 
 ## 选择命令行工具
 
-[入门项目](./quickstart)包含精简版 CLI，提供 `scan`、`build`、`deploy` 和本地 `dev`。项目内的 `npm run dev` 会启动独立调度器、执行器和控制台，`npm run deploy` 保留远端默认版本。下文使用完整源码工作区中的 CLI，它的 `dev` 命令连接已有开发池。
+[入门项目](./quickstart)包含精简版 CLI，提供 `scan`、`build`、`deploy` 和本地 `dev`。直接使用项目自带的 npm 脚本即可。`npm run dev` 会启动独立调度器、执行器和控制台，`npm run deploy` 保留远端默认版本。
+
+## 从 npm 安装完整版 CLI
+
+推荐使用 Node.js 24，最低版本为 22.19.0。如果在已有应用中定义任务，请把 [SDK](./trigger) 加入运行时依赖，把[完整版 CLI](https://www.npmjs.com/package/@flaretask/cli) 加入开发依赖。
+
+```sh
+npm install @flaretask/sdk
+npm install --save-dev @flaretask/cli
+npm exec -- flaretask help
+```
+
+在 npm 脚本中可以直接使用下文的 `flaretask` 命令。在终端里请加上 `npm exec --`，例如 `npm exec -- flaretask doctor`。如果只想临时试用完整版，可在入门项目之外运行 `npm exec --package=@flaretask/cli@latest -- flaretask help`。
 
 ## 从源码运行
 
-在 FlareTask 工作区根目录执行以下命令。推荐 Node.js 24，最低为 22.19.0。无需全局安装。
+开发 FlareTask 本身或创建 Cloudflare 资源时，请在[源码仓库](https://github.com/flaretask/flaretask)根目录运行以下命令。
 
 ```sh
 npm ci
@@ -17,7 +29,7 @@ node packages/cli/dist/index.js help
 npm exec --offline -- flaretask scan --cwd examples/nextjs-invoice
 ```
 
-下文简写为 `flaretask`。如果终端找不到命令，换成 `node packages/cli/dist/index.js`，或者在前面加 `npm exec --offline --`。在 npm 脚本中可以直接使用工作区安装的命令。
+npm 发布的 CLI 可以向已有控制面部署任务。`npm run cloud` 使用的基础设施脚本在源码仓库中。
 
 ## 命令速查
 
@@ -46,10 +58,12 @@ npm exec --offline -- flaretask scan --cwd examples/nextjs-invoice
 
 ## 检查并发布
 
+在应用目录中检查[任务扫描](./config)和构建结果。运行最后一条命令前，先设置[目标环境和项目凭据](./deployment)。
+
 ```sh
-flaretask scan --cwd examples/nextjs-invoice
-flaretask build --cwd examples/nextjs-invoice --out ./build-preview
-flaretask deploy --cwd examples/nextjs-invoice
+npm exec -- flaretask scan
+npm exec -- flaretask build --out ./build-preview
+npm exec -- flaretask deploy
 ```
 
 检查 `scan` 的 `allTaskIds`、`trackedSourceFiles` 和 `diagnostics`。重复任务 ID 或受限导入会让命令以非零状态退出。`build` 还会检查是否实际导出了任务。省略 `--out` 时，构建目录位于系统临时目录。`deploy` 不读取上一步的输出目录。
@@ -98,10 +112,10 @@ CLI 不会自动加载应用的 `.env`。`secrets sync` 读取的文件是待上
 ## 本地调试与密钥预览
 
 ```sh
-flaretask dev --cwd examples/nextjs-invoice
+npm exec -- flaretask dev --pull
 ```
 
-用 Ctrl+C 停止开发机，正在本机执行的任务会被终止。`dev` 不会启动控制面或自动发版，参阅[执行器接入](./runners)。
+加上 `--pull` 时，完整版 CLI 会连接已有的开发池。需要单独启动控制面并发布版本。按 Ctrl+C 停止开发机，正在本机执行的任务也会终止。参阅[执行器接入](./runners)。
 
 ```sh
 flaretask secrets sync --env-file .env.tasks --pools cloudflare --dry-run

@@ -4,7 +4,7 @@
 
 ## 从源码创建 Cloudflare 环境
 
-已有控制面时可跳过这一步。本地试用只需[入门项目](./quickstart)。部署到云端需要完整源码。在仓库根目录执行 `npm ci` 和 `npm run build`，然后使用独立的部署名称预览资源。
+已有控制面时可跳过这一步。本地试用只需[入门项目](./quickstart)。创建 Cloudflare 资源需要[源码仓库](https://github.com/flaretask/flaretask)中的 `cloud` 脚本。在仓库根目录执行 `npm ci` 和 `npm run build`，然后使用独立的部署名称预览资源。
 
 ```sh
 node scripts/cloud.mjs plan --name report-lab --cap 1
@@ -33,15 +33,17 @@ node scripts/cloud.mjs setup --name report-lab
 
 在服务端或 CI 设置 `TASK_PLATFORM_API_URL`、`TASK_PLATFORM_API_KEY`、`TASK_PLATFORM_PROJECT_ID` 和 `TASK_PLATFORM_ENV`。控制面通过 API Key 决定项目和环境，清单中的字段应与它一致。只把可信代码交给构建机执行。
 
+如果已有应用安装了[完整版 CLI](./cli)，请在任务项目的根目录运行以下命令。发布新版本可能会切换环境默认版本。
+
 ```sh
-flaretask scan
-flaretask build --out ./build-preview
-flaretask deploy
+npm exec -- flaretask scan
+npm exec -- flaretask build --out ./build-preview
+npm exec -- flaretask deploy
 ```
 
-以下行为适用于完整 [CLI](./cli)。入门项目的 `npm run deploy` 会保留原默认版本，不会激活新定时计划。
+[入门项目](./quickstart)的 `npm run deploy` 使用自带的精简版 CLI，会保留原默认版本，不会激活新定时计划。
 
-`deploy` 在本地构建后，按 `taskContentHash` 查询已有版本。如果命中 `ready`，命令返回 `reusedExisting: true`，跳过上传和切换默认版本。未命中时，CLI 上传代码包和依赖包，由控制面校验 SHA-256，再登记 `ready` 版本、设为默认并同步定时计划。
+完整版 CLI 在本地构建后，按 `taskContentHash` 查询已有版本。如果命中 `ready`，命令返回 `reusedExisting: true`，跳过上传和切换默认版本。未命中时，CLI 上传代码包和依赖包，由控制面校验 SHA-256，再登记 `ready` 版本、设为默认并同步定时计划。
 
 ```sh
 curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \

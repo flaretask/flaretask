@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { article, pages, slugs, loc, fire, shell, esc } from "./theme.mjs"
-import { front, documentation, examples, changes } from "./pages.mjs"
+import { front, documentation, examples, changes, quickstartCommands } from "./pages.mjs"
 import { landscape } from "./landscape.mjs"
 import { buildStarter } from "./starter.mjs"
 
@@ -21,6 +21,12 @@ const library = [
   "# FlareTask",
   "",
   "> FlareTask runs TypeScript background tasks entirely on Cloudflare by default. Self-hosted runners are optional.",
+  "",
+  "Use Node.js 24 and npm to run the local starter.",
+  "",
+  ...quickstartCommands.split("\n").map(command => "    " + command),
+  "",
+  "For an existing project, install @flaretask/sdk and add @flaretask/cli as a development dependency.",
 ]
 
 // Only publish generated HTML, explicit assets, and a sanitized SDK starter.
@@ -94,7 +100,9 @@ for (const zh of [false, true]) {
     for (let i = 0; i < parts.length; i++) {
       const [, heading] = toc[i - 1] || []
       const text = parts[i]
-        .replace(/```[\s\S]*?```/g, " ")
+        // Keep installation commands searchable without indexing whole code examples.
+        .replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) =>
+          " " + code.split("\n").filter(line => /^npm (create|install) /.test(line)).join(" ") + " ")
         .replace(/[#`*|]/g, "")
         .replace(/\s+/g, " ")
         .trim()

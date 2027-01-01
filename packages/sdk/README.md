@@ -1,12 +1,25 @@
 # `@flaretask/sdk`
 
-TypeScript SDK for FlareTask background tasks. See the [developer guides](../../apps/website/content/en/overview.md) or [中文文档](../../apps/website/content/zh/overview.md).
+TypeScript SDK for FlareTask background tasks. See the [developer guides](https://flaretask.dev/docs) or [中文文档](https://flaretask.dev/zh/docs).
 
 ## Installation
 
-Use the [TypeScript starter](../../apps/website/content/en/quickstart.md) or build from the full workspace with `npm ci` and `npm run build`. Both use local workspace packages. The examples below use the full CLI.
+Use Node.js 24 (minimum 22.19.0) and npm. For a new project, follow the [quickstart](https://flaretask.dev/docs/quickstart).
 
-Set two environment variables (or call `configure()`):
+```sh
+npm create flaretask@latest my-jobs
+cd my-jobs
+npm run dev
+```
+
+The starter includes the SDK and a local runtime. It needs no credentials. In an **existing application**, install the SDK on the server. The examples here also use Zod and the [full CLI](https://www.npmjs.com/package/@flaretask/cli).
+
+```sh
+npm install @flaretask/sdk zod
+npm install --save-dev @flaretask/cli
+```
+
+For a remote control plane, set the following server environment variables or call `configure({ apiUrl, apiKey })`. Keep the key out of client code.
 
 ```bash
 TASK_PLATFORM_API_URL=https://your-control-plane.workers.dev
@@ -34,9 +47,6 @@ export default defineConfig({
       factor: 2,
       randomize: true,
     },
-  },
-  build: {
-    external: ["sharp"],            // Kept out of codeBundle & shipped in depsBundle
   },
 });
 ```
@@ -231,6 +241,8 @@ export async function listScheduledEmails() {
 
 ## 6. CLI Commands
 
+Run these in a task project with the full CLI installed. The CLI discovers exports in `workers/` or `src/trigger/` by default. For remote deployment, also set `TASK_PLATFORM_PROJECT_ID` and `TASK_PLATFORM_ENV`. A newly created release becomes the default. See [deployment and rollback](https://flaretask.dev/docs/deployment).
+
 ```bash
 # Validate tasks, detect forbidden Next.js request imports, compute taskContentHash
 npm exec --offline -- flaretask scan
@@ -241,9 +253,9 @@ npm exec --offline -- flaretask build
 # Deploy, reusing a matching ready release
 npm exec --offline -- flaretask deploy
 
-# Run local hot-reload dev runner (zero Docker)
+# Start the local runtime in a generated starter, or join a dev pool in other projects
 npm exec --offline -- flaretask dev
 
-# Sync .env secrets into Control Plane's AES-256-GCM vault
+# Preview secret changes without writing them
 npm exec --offline -- flaretask secrets sync --env-file .env.tasks --pools cloudflare --dry-run
 ```

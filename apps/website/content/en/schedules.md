@@ -52,7 +52,7 @@ When both day fields are restricted, both conditions must match. The scheduler s
 
 ## Deploy, inspect, and change a schedule
 
-These steps use the [full workspace CLI](./cli). The downloadable starter leaves the default release unchanged, so its `npm run deploy` command alone does not activate new schedules.
+Use the [full CLI from npm](./cli) for these steps. The starter's `npm run deploy` leaves the default release unchanged, so it does not activate new schedules.
 
 1. Run `flaretask build` and check the schedule, time zone, and task ID in the manifest.
 2. Run `flaretask deploy` and confirm that the release is now the default for the target environment. A default release change or rollback recalculates the next firing time and disables schedules missing from the new manifest.

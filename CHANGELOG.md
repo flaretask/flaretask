@@ -6,7 +6,7 @@
 - Discover typed tasks and durable workflows in the packaged SDK. The tour covers concurrent jobs, retries, cancellation and event-driven approval.
 - Replay a run using the original input and release, or supply changes. Follow the link back to the source run and inspect execution attempts.
 - Plan an isolated Cloudflare deployment, check readiness, manage credentials and review upgrades and destruction. Live provisioning is still a preview.
-- Package the CLI, local runtime, agent, supervisor, SDK, protocol and project generator. Test fresh installs from tarballs and ZIPs.
+- Publish all seven packages on npm. Start a project with `npm create flaretask@latest my-jobs` or add the [SDK](https://www.npmjs.com/package/@flaretask/sdk) and [CLI](https://www.npmjs.com/package/@flaretask/cli) to an existing project.
 - Include English and Chinese guides, a Trigger.dev migration walkthrough and offline integration examples.
 
 ### Upgrade notes

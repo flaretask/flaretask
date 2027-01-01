@@ -67,7 +67,13 @@ for (const btn of all("[data-copy], [data-copy-id]"))
     const msg = q(".toast")
     try {
       await navigator.clipboard.writeText(code.textContent)
-      msg.textContent = copyId ? t("Run ID copied", "已复制运行 ID") : t("Code copied", "代码已复制")
+      if (btn.closest(".install-line")) {
+        btn.classList.add("copied")
+        setTimeout(() => btn.classList.remove("copied"), 1900)
+        msg.textContent = t("Command copied", "命令已复制")
+      } else {
+        msg.textContent = copyId ? t("Run ID copied", "已复制运行 ID") : t("Code copied", "代码已复制")
+      }
     } catch {
       const r = document.createRange()
       r.selectNodeContents(code)

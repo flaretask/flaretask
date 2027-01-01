@@ -732,6 +732,56 @@ pre code {
   padding: 19px 22px;
   line-height: 1.4;
 }
+.install-line.block {
+  width: fit-content;
+  max-width: 100%;
+  margin: 26px 0 0;
+  background: #0c0e1eef;
+  border-color: #ffffff38;
+  box-shadow: 0 5px 20px #0706112b;
+  overflow: visible;
+}
+.install-line [data-copy] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: auto;
+  min-height: 50px;
+  gap: 11px;
+  padding: 9px 15px;
+  background: transparent;
+  border-radius: inherit;
+  color: #f3f2ff;
+  font: 14px/1.55 var(--mono);
+  text-align: left;
+}
+.install-line [data-copy]:hover {
+  background: #ffffff0b;
+}
+.install-line [data-copy] > span:first-child {
+  color: var(--orange);
+}
+.copy-icons {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  margin-left: 10px;
+  color: #b8bcd5;
+}
+.install-line button:hover .copy-icons {
+  color: var(--orange);
+}
+.copy-icons svg + svg,
+.copied .copy-icons svg:first-child {
+  display: none;
+}
+.copied .copy-icons svg + svg {
+  display: block;
+  color: #70e8c0;
+}
+.install-line + .actions {
+  margin-top: 18px;
+}
 .source .block {
   margin: 0;
   border-radius: 0;
@@ -925,6 +975,20 @@ footer p {
 }
 .bottomline .actions {
   justify-content: center;
+}
+.bottomline > p {
+  max-width: 430px;
+  margin: 17px auto 0;
+  color: #c0c4d9;
+  text-wrap: balance;
+}
+.bottomline .block {
+  max-width: 430px;
+  margin: 24px auto 0;
+  text-align: left;
+}
+.bottomline pre {
+  white-space: pre-wrap;
 }
 footer {
   padding: 58px 0 0;
@@ -1715,6 +1779,18 @@ dialog input {
   }
 }
 @media (max-width: 580px) {
+  .install-line [data-copy] {
+    padding: 8px 11px;
+    gap: 7px;
+    font-size: 13px;
+    min-height: 46px;
+  }
+  .copy-icons {
+    margin-left: 3px;
+  }
+  .bottomline .actions {
+    gap: 10px;
+  }
   .top-cta,
   .language svg:last-child {
     display: none;
@@ -1846,6 +1922,19 @@ dialog input {
   .bottomline .btn {
     padding: 0 13px;
     font-size: 13px;
+  }
+}
+@media (max-width: 380px) {
+  .install-line [data-copy] {
+    gap: 5px;
+    padding-inline: 7px;
+    font-size: min(3.65vw, 13px);
+  }
+  .install-line [data-copy] > span:first-child {
+    display: none;
+  }
+  .copy-icons {
+    margin-left: 0;
   }
 }
 @media (max-width: 370px) {

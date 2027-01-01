@@ -52,7 +52,7 @@ export const digest = schedules.task({
 
 ## 发布、检查和更新
 
-以下步骤使用[完整工作区 CLI](./cli)。下载的入门项目保留当前默认版本，单独运行其中的 `npm run deploy` 不会激活新计划。
+以下步骤使用[从 npm 安装的完整版 CLI](./cli)。入门项目中的 `npm run deploy` 保留当前默认版本，不会激活新计划。
 
 1. 运行 `flaretask build` 并检查清单中的计划、时区和任务 ID。
 2. 用 `flaretask deploy` 发布，确认该版本已成为目标环境的默认版本。切换默认版本或回滚时，控制面重新计算下次触发时间，并停用新清单中缺失的旧计划。

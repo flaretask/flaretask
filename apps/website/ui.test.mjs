@@ -8,6 +8,22 @@ const browser = await chromium.launch(
   fs.existsSync("C:/Program Files/Google/Chrome/Application/chrome.exe") ? { channel: "chrome" } : {},
 )
 const errors = []
+const createCommand = "npm create flaretask@latest my-jobs"
+const quickstart = createCommand + "\ncd my-jobs\nnpm run dev"
+// Chrome converts line endings to CRLF on the Windows clipboard.
+const clipboardText = async page => (await page.evaluate(() => navigator.clipboard.readText())).replaceAll("\r\n", "\n")
+
+async function checkInstall(page, prefix) {
+  const command = page.locator(".hero .install-line [data-copy]")
+  assert.equal(await command.locator("code").textContent(), createCommand)
+  assert.equal(await page.locator(".hero .primary").getAttribute("href"), prefix + "/docs/quickstart")
+  await command.click()
+  assert.equal(await clipboardText(page), createCommand)
+  assert.equal(await page.locator(".toast").textContent(), prefix ? "命令已复制" : "Command copied")
+  await page.locator(".bottomline [data-copy]").click()
+  assert.equal(await clipboardText(page), quickstart)
+  assert.ok(await command.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+}
 
 async function readTree(flow) {
   // Read an entire diagram in one frame so counters and progress cannot race.
@@ -495,7 +511,10 @@ try {
           path + " overflows at " + width,
         )
         await page.locator("main h1").waitFor()
-        if (!route) await checkArchitecture(page, width)
+        if (!route) {
+          await checkInstall(page, prefix)
+          await checkArchitecture(page, width)
+        }
         count++
       }
     }
@@ -506,10 +525,14 @@ try {
   await page.locator("#contents").click()
   await page.locator('#sidebar a[href="/docs/quickstart"]').click()
   await page.locator("article [data-copy]").first().click()
-  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /npm install\s+npm run dev/)
+  assert.equal(await clipboardText(page), quickstart)
   await page.locator(".language").click()
   await page.waitForURL("**/zh/docs/quickstart")
+  await page.locator("article [data-copy]").first().click()
+  assert.equal(await clipboardText(page), quickstart)
   await page.locator("[data-search]").click()
+  await page.locator("dialog input").fill(createCommand)
+  await page.locator('#matches a[href^="/zh/docs/quickstart"]').first().waitFor()
   await page.locator("dialog input").fill("triggerAndWait")
   await page.locator("#matches a").first().waitFor()
   await page.keyboard.press("Enter")
@@ -529,6 +552,7 @@ try {
   }
   await page.setViewportSize({ width: 320, height: 750 })
   await page.goto("/zh")
+  await checkInstall(page, "/zh")
   await checkArchitecture(page, 320)
   // Drain immediately after autoplay begins, before either self-hosted slot finishes.
   await page.setViewportSize({ width: 1200, height: 810 })

@@ -70,14 +70,18 @@ VALUES
 
 ## 启动自托管 Agent
 
-在已完成 `npm run build` 的工作区运行，提前向进程注入 `TASK_RUNNER_TOKEN` 明文。生产环境应把启动命令交给进程管理器，连接断开后检查状态并重启。
+在执行器主机上准备一个独立的 Node.js 项目，安装 [@flaretask/agent](https://www.npmjs.com/package/@flaretask/agent)。启动 Agent 时通过密钥管理器注入原始 `TASK_RUNNER_TOKEN`。生产环境应把启动命令交给进程管理器，连接断开后检查状态并重启。
+
+```sh
+npm install @flaretask/agent
+```
 
 ```sh
 export TASK_POOL_WS_URL=wss://tasks.example.com/v1/pools/self-hosted:render/connect
 export TASK_RUNNER_ID=render-01
 export TASK_RUNNER_SLOTS=2
 export TASK_RUNNER_MODE=process
-node apps/self-hosted-agent/dist/cli.js
+npm exec -- flaretask-agent start
 ```
 
 - `TASK_POOL_WS_URL`、`TASK_RUNNER_ID`、`TASK_RUNNER_TOKEN` 缺一项时入口不会自动启动。
@@ -98,13 +102,13 @@ node apps/self-hosted-agent/dist/cli.js
 
 ## 启动开发机
 
-通过密钥管理器注入 `TASK_PLATFORM_DEV_TOKEN`。以下配置要与 D1 中的项目及环境一致，`prod` 和 `production` 均被拒绝。
+在任务项目中安装[完整版 CLI](./cli)，通过密钥管理器注入 `TASK_PLATFORM_DEV_TOKEN`。以下配置要与 D1 中的项目及环境一致，`prod` 和 `production` 均被拒绝。
 
 ```sh
 export TASK_PLATFORM_WS_URL=wss://tasks.example.com/v1/pools/dev:workbench/connect
 export TASK_PLATFORM_PROJECT_ID=proj_example
 export TASK_PLATFORM_ENV=dev
-flaretask dev
+npm exec -- flaretask dev --pull
 ```
 
 在同一环境先发布包含目标任务 ID 的版本。用该环境的服务端 SDK 触发一次，指定完整池 ID。

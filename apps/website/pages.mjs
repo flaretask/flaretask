@@ -1,6 +1,18 @@
 import { readFileSync } from "node:fs"
 import { icon, loc, codeBlock, pages, article, esc, slugs, fire } from "./theme.mjs"
 import { architecture, cloudMark, serviceLink } from "./architecture.mjs"
+
+const createProject = "npm create flaretask@latest my-jobs"
+export const quickstartCommands = createProject + "\ncd my-jobs\nnpm run dev"
+
+function installLine(zh) {
+  const label = zh ? "复制创建项目的命令" : "Copy project creation command"
+  return `<div class="install-line block"><button data-copy aria-label="${label}" title="${label}">
+    <span aria-hidden="true">$</span><code>${createProject}</code>
+    <span class="copy-icons">${icon("Copy", 16)}${icon("Check", 17)}</span>
+  </button></div>`
+}
+
 // Keep copied code runnable and in sync with the three tasks deployed to the playground.
 const [shared, ...definitions] = readFileSync(new URL("../../examples/playground/workers/demo.ts", import.meta.url), "utf8")
   .replaceAll("\r\n", "\n").trim().split(/\n(?=export const )/)
@@ -125,10 +137,11 @@ export function front(zh) {
   ]
   return `<main id="main">
  <section class="hero"><img class="sky" fetchpriority="high" alt="" src="/dusk.png" width="640" height="288"><div class="wrap hero-in">
- <a class="version" href="${doc("concepts")}">${cloudMark}${t("Runs entirely on Cloudflare", "全程运行在 Cloudflare 上")} ${icon("ArrowUpRight", 14)}</a>
+ <a class="version" href="#how-it-works">${cloudMark}${t("Runs entirely on Cloudflare", "全程运行在 Cloudflare 上")} ${icon("ArrowDown", 14)}</a>
  <h1>${t("Deploy once.", "一次发布，")}<br><em>${t("Run in parallel.", "并行执行。")}</em></h1>
- <p>${t(`Run TypeScript tasks locally without an account. Deploy to Cloudflare when you're ready. ${serviceLink("workers", "Workers")} receive requests and ${serviceLink("containers", "Containers")} run your code.`, `无需账号，在本机就能跑通 TypeScript 后台任务。部署到 Cloudflare 后，由 ${serviceLink("workers", "Workers")} 接收请求，${serviceLink("containers", "Containers")} 并行执行代码。`)}</p>
- <div class="actions"><a class="btn primary" href="#playground">${t("Try it live", "在线体验")} ${icon("ArrowRight", 18)}</a><a class="btn subtle" href="#how-it-works">${icon("Play", 16)} ${t("How it works", "工作原理")}</a></div>
+ <p>${t(`Run TypeScript jobs locally without an account. Deploy to Cloudflare, where ${serviceLink("workers", "Workers")} schedule your tasks and ${serviceLink("containers", "Containers")} run them in parallel.`, `无需账号，在本机就能运行 TypeScript 后台任务。部署到 Cloudflare 后，由 ${serviceLink("workers", "Workers")} 调度任务，${serviceLink("containers", "Containers")} 并行执行。`)}</p>
+ ${installLine(zh)}
+ <div class="actions"><a class="btn primary" href="${doc("quickstart")}">${t("Quickstart", "快速开始")} ${icon("ArrowRight", 18)}</a><a class="btn subtle" href="#playground">${icon("Play", 16)} ${t("Try it live", "在线体验")}</a></div>
  </div></section>
  ${architecture(zh)}
  <div class="wrap showcase">${demo(zh)}</div>
@@ -187,7 +200,10 @@ const runs = await Promise.all(
    .join("")}
  <a href="${doc("runners")}">${t("Read the runner guide", "查看执行器指南")} ${icon("ArrowRight", 15)}</a></div>
  </div></section>
- <section class="wrap bottomline">${fire}<h2>${t("Run your first task.", "运行第一个任务。")}</h2><div class="actions"><a class="btn primary" href="/flaretask-starter.zip" download>${icon("Download")} ${t("Download starter", "下载入门项目")}</a><a class="btn subtle" href="${doc("quickstart")}">${t("Read the quickstart", "查看快速入门")} ${icon("ArrowRight")}</a></div></section></main>`
+ <section class="wrap bottomline">${fire}<h2>${t("Run your first task.", "运行第一个任务。")}</h2>
+ <p>${t("Use Node.js 24 and npm. Open the Dashboard link in your terminal to see the result.", "推荐使用 Node.js 24 和 npm。运行后打开终端里的控制台链接，查看任务结果。")}</p>
+ ${codeBlock(quickstartCommands, "sh", zh)}
+ <div class="actions"><a class="btn primary" href="${doc("quickstart")}">${t("Read the quickstart", "查看快速入门")} ${icon("ArrowRight")}</a><a class="btn subtle" href="/flaretask-starter.zip" download>${icon("Download")} ${t("Download ZIP", "下载 ZIP")}</a></div></section></main>`
 }
 export function documentation(zh, slug, src) {
   const { doc, t } = loc(zh)
@@ -263,7 +279,9 @@ export function examples(zh) {
 }
 export function changes(zh) {
   const { doc, t } = loc(zh)
-  return `<main id="main" class="wrap subpage changes"><div class="eyebrow">${icon("History")} ${t("Changelog", "更新日志")}</div><h1>${t("What’s new", "最新动态")}</h1><div class="entry"><div><b><a href="https://github.com/flaretask/flaretask/releases">v0.2.0 ${icon("ArrowUpRight", 14)}</a></b><time datetime="2027-01-01">${t("January 1, 2027", "2027 年 1 月 1 日")}</time></div><article><h2>${t("FlareTask for TypeScript", "FlareTask 的 TypeScript 工具链")}</h2><p>${t("Define a task once and run it on Cloudflare Containers, a self-hosted server, or a development machine. This preview ships with a TypeScript starter and a dashboard for following a run from submission through completion.", "一次定义即可在云端容器、自有服务器或开发机运行任务。预览版提供 TypeScript 入门项目与可跟踪运行全过程的控制台。")}</p>
+  return `<main id="main" class="wrap subpage changes"><div class="eyebrow">${icon("History")} ${t("Changelog", "更新日志")}</div><h1>${t("What’s new", "最新动态")}</h1><div class="entry"><div><b><a href="https://github.com/flaretask/flaretask/releases/tag/v0.2.0">v0.2.0 ${icon("ArrowUpRight", 14)}</a></b><time datetime="2027-01-01">${t("January 1, 2027", "2027 年 1 月 1 日")}</time></div><article><h2>${t("FlareTask is on npm", "FlareTask 已发布到 npm")}</h2>
+ <p>${t('Start a TypeScript project with <a href="https://www.npmjs.com/package/create-flaretask">create-flaretask</a>. The starter includes a local scheduler, a task runner and a Dashboard. For existing projects, install the <a href="https://www.npmjs.com/package/@flaretask/sdk">SDK</a> and <a href="https://www.npmjs.com/package/@flaretask/cli">CLI</a> from npm.', '使用 <a href="https://www.npmjs.com/package/create-flaretask">create-flaretask</a> 创建 TypeScript 项目，内含本地调度器、执行器和控制台。已有项目可从 npm 安装 <a href="https://www.npmjs.com/package/@flaretask/sdk">SDK</a> 和 <a href="https://www.npmjs.com/package/@flaretask/cli">CLI</a>。')}</p>
+ ${codeBlock(quickstartCommands, "sh", zh)}
  ${[
    [
      "tasks",

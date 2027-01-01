@@ -4,7 +4,7 @@
 
 ## 跑通对照用例
 
-先按[快速开始](./quickstart)下载包含 SDK 和本地执行环境的 TypeScript 项目。运行 `npm run dev`，在终端给出的控制台链接中查看 `report.summary`。输入 `[2, 3]` 时，平均值应为 `"2.50"`。
+先按[快速开始](./quickstart)用 `npm create flaretask@latest my-jobs` 创建独立的 TypeScript 项目。进入 `my-jobs` 运行 `npm run dev`，在终端给出的控制台链接中查看 `report.summary`。输入 `[2, 3]` 时，平均值应为 `"2.50"`。
 
 列出原任务的 ID、输入校验、输出、超时、重试策略、队列、密钥、定时计划和调用方。标记会发起外部请求的步骤。把计算逻辑提取到普通 TypeScript 函数中，让两个处理函数用相同的输入做测试。
 

@@ -4,7 +4,9 @@
 
 ## 先检查入门项目
 
-运行 `node --version`，推荐 Node.js 24，最低为 22.19.0。在解压目录运行 `npm install` 和 `npm run demo`。如果任务成功但控制台已关闭，请运行 `npm run dev` 或 `npm run tour`，打开本次会话打印的链接。先停止该目录中的其他会话。需要清空历史时，停止启动器并运行 `npm run reset` 归档本地数据。
+运行 `node --version`，推荐 Node.js 24，最低为 22.19.0。若 `npm create` 提示目标目录已存在，请换一个新目录名。若项目已创建但安装依赖失败，检查 npm 网络连接后在项目目录运行 `npm install`。使用 ZIP 时，解压后也需要这一步。
+
+在项目目录运行 `npm run demo`。该命令会在打印结果后退出。要保持控制台开启，请运行 `npm run dev` 或 `npm run tour`，打开本次会话打印的链接。重新启动前先停止该目录中的其他会话。需要归档本地历史时，停止启动器并运行 `npm run reset`。
 
 ## 获取运行详情、日志和产物
 

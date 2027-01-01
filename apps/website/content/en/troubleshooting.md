@@ -4,7 +4,9 @@ Start with the `runId` and use the run detail to locate the problem in release s
 
 ## Check the starter first
 
-Run `node --version` and use Node.js 24 or at least 22.19.0. Run `npm install` from the extracted folder, then `npm run demo`. If that succeeds but the Dashboard closes, start `npm run dev` or `npm run tour` and use the link printed by this session. Stop other sessions in this folder before starting again. If you need a clean history, stop the launcher and run `npm run reset` to archive local data.
+Check `node --version`. Use Node.js 24 or at least 22.19.0. If `npm create` stopped because the destination exists, choose a new directory. If it created the project but dependency installation failed, fix npm connectivity and run `npm install` inside the project. A ZIP download also requires this install step.
+
+Run `npm run demo` from the project folder. This command exits after printing the result. For a persistent Dashboard, start `npm run dev` or `npm run tour` and use the link printed by this session. Stop other sessions in this folder before starting again. To archive local history, stop the launcher and run `npm run reset`.
 
 ## Fetch details, logs and artifacts
 

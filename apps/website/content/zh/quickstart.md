@@ -1,18 +1,18 @@
 # 运行第一个任务
 
-在本机运行 TypeScript 任务，并在控制台查看结果。入门项目包含 SDK、本地调度器和 Node.js 执行器，无需 Cloudflare 账号或项目密钥。
+在本机运行 TypeScript 任务，并在控制台查看结果。入门项目包含 SDK、本地调度器和 Node.js 执行器，无需 Cloudflare 账号、项目密钥或 Docker。
 
 ## 启动本地项目
 
-[下载 TypeScript 入门项目](/flaretask-starter.zip) 并解压。推荐使用 Node.js 24，最低版本为 22.19.0，并安装 npm。在解压目录的上一级打开终端。
+请准备 npm 和 **Node.js 24**（最低 22.19.0）。在准备存放新项目的目录中运行以下命令。按提示允许 npm 安装 [create-flaretask](https://www.npmjs.com/package/create-flaretask)，选择模板时按回车使用默认的 `tour`。
 
 ```sh
-cd flaretask-starter
-npm install
+npm create flaretask@latest my-jobs
+cd my-jobs
 npm run dev
 ```
 
-安装会下载第三方依赖。FlareTask 各个包已作为 npm 工作区随项目提供。首次运行会通过 Miniflare 在本机启动 Worker，构建并提交任务，再用 Node.js 进程执行。请保持终端开启。
+脚手架会创建 `my-jobs` 并安装依赖。如果目录已存在，请把前两行里的 `my-jobs` 换成新的目录名。首次运行会通过 Miniflare 在本机启动 Worker，构建并提交任务，再用 Node.js 进程执行。请保持终端开启。若不希望自动打开浏览器，可用 `npm run dev -- --no-open` 启动。
 
 ## 查看运行结果
 
@@ -38,7 +38,7 @@ npm run dev
 
 引导默认提交八个缩略图计算任务，并演示一次失败重试、手动调用日报任务和取消执行中的任务。`tour.review` 暂停时，可在控制台批准或拒绝草稿，也可以在终端回答审批问题。一次性模式会自动发送一个示例批准决定。可以运行 `npm run tour -- --jobs 20` 观察更大的批次。详见[控制台指南](./dashboard)。
 
-[在线体验](https://flaretask.dev/zh#playground)使用独立的 Cloudflare 环境执行三个固定任务，请仅输入示例数字。架构图用动画说明调度原理。下载的项目在本机运行。若不希望自动打开浏览器，可运行 `npm run dev -- --no-open`。
+[在线体验](https://flaretask.dev/zh#playground)在共享的 Cloudflare 环境中执行三个固定示例，请仅输入示例数字。用 `npm run dev` 启动的任务在本机运行。
 
 ## 阅读任务
 
@@ -61,7 +61,21 @@ export const summary = schemaTask({
 })
 ```
 
-## 从源码生成项目
+## 其他启动方式
+
+如果只需要报表任务，可使用 `npm create flaretask@latest my-report -- --template basic`。精简模板不包含 `workers/tour.ts` 和 `tour` 命令。
+
+### 下载 ZIP
+
+[下载 TypeScript 入门项目](/flaretask-starter.zip)并解压。压缩包包含 FlareTask 工作区，安装第三方依赖仍需联网。在解压目录的上一级运行以下命令。
+
+```sh
+cd flaretask-starter
+npm install
+npm run dev
+```
+
+### 从源码生成项目
 
 已有完整的 FlareTask 源码时，也可以在新的同级目录生成相同的入门项目。在仓库根目录运行以下命令。生成器会构建本地包，创建目录并安装依赖。
 
@@ -72,8 +86,6 @@ cd ../my-flaretask
 npm run dev
 ```
 
-如果只需要报表任务，请选择 `--template basic`。精简模板不包含引导任务和 `tour` 命令。请指定尚未使用的目录，生成器会保留已有目录。
-
 ## 检查构建产物
 
 ```sh
@@ -82,7 +94,7 @@ npm run scan
 npm run build
 ```
 
-扫描结果中会列出 `report.summary` 和引导任务。构建命令检查任务导出，并把版本清单、代码包和依赖包写入 `.flaretask/build/`。阅读[工作原理](./concepts)，了解一次任务从提交到执行的过程。
+扫描结果中会列出 `report.summary` 和项目包含的引导任务。构建命令检查任务导出，并把版本清单、代码包和依赖包写入 `.flaretask/build/`。阅读[工作原理](./concepts)，了解一次任务从提交到执行的过程。
 
 ## 连接远程环境
 

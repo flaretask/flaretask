@@ -4,13 +4,13 @@ Call `trigger` on the server and return as soon as you receive a run ID. Store t
 
 ## Use the SDK in an existing app
 
-The [starter](./quickstart) includes the SDK as an npm workspace. To try it in a separate Node.js server project, keep the extracted starter alongside that project, complete its `npm install` and run the following in your server directory.
+The [starter](./quickstart) already includes the SDK. In an existing Node.js app, install [@flaretask/sdk](https://www.npmjs.com/package/@flaretask/sdk) as a runtime dependency in the server directory.
 
 ```sh
-npm install ../flaretask-starter/packages/protocol ../flaretask-starter/packages/sdk
+npm install @flaretask/sdk
 ```
 
-These are local file dependencies. Keep both directories available to your build environment. Copy or share the task types used by your server and adjust relative imports. The examples below assume `workers/report.ts` is in your application.
+The SDK installs its own protocol dependency. If you only submit jobs, the SDK is enough. To build and publish task definitions from the same project, add the [full CLI](./cli) as a development dependency. The example below imports the task type from `workers/report.ts`. If tasks live elsewhere, share their types and adjust the import path.
 
 ## Submit from the server
 

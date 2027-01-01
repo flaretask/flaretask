@@ -4,11 +4,23 @@ Use the FlareTask CLI to inspect, build and publish tasks, connect a development
 
 ## Choose the right CLI
 
-The [starter](./quickstart) contains a small CLI for `scan`, `build`, `deploy` and local `dev`. In that project, `npm run dev` starts its own scheduler, executor and Dashboard. `npm run deploy` keeps the remote default release unchanged. The commands below refer to the full CLI in the source workspace. Its `dev` command connects to an existing development pool.
+The [starter](./quickstart) includes a small CLI for `scan`, `build`, `deploy` and local `dev`. Use its npm scripts as provided. `npm run dev` starts the scheduler, executor and Dashboard. `npm run deploy` keeps the remote default release unchanged.
+
+## Install the full CLI from npm
+
+Use Node.js 24 (minimum 22.19.0). In an existing application that defines tasks, install the [SDK](./trigger) as a runtime dependency and the [full CLI](https://www.npmjs.com/package/@flaretask/cli) as a development dependency.
+
+```sh
+npm install @flaretask/sdk
+npm install --save-dev @flaretask/cli
+npm exec -- flaretask help
+```
+
+You can call `flaretask` directly in npm scripts. In a terminal, prefix the command with `npm exec --`, as in `npm exec -- flaretask doctor`. For a one-off command without a project installation, run `npm exec --package=@flaretask/cli@latest -- flaretask help` outside the starter.
 
 ## Run from source
 
-From the FlareTask workspace root, use Node.js 24 or a supported version starting at 22.19.0. A global installation is optional.
+To work on FlareTask itself or provision Cloudflare resources, run these commands from the [source repository](https://github.com/flaretask/flaretask) root.
 
 ```sh
 npm ci
@@ -17,7 +29,7 @@ node packages/cli/dist/index.js help
 npm exec --offline -- flaretask scan --cwd examples/nextjs-invoice
 ```
 
-The examples below use `flaretask` for brevity. If your shell cannot find the command, replace it with `node packages/cli/dist/index.js` or prefix it with `npm exec --offline --`. npm scripts can call the workspace executable directly.
+The published CLI can deploy tasks to an existing control plane. The infrastructure scripts for `npm run cloud` live in the source repository.
 
 ## Commands
 
@@ -46,10 +58,12 @@ The default working directory is npm's `INIT_CWD` if set, otherwise the current 
 
 ## Inspect and publish
 
+From the application directory, check [task discovery](./config) and the build output before deploying. Set the [target environment and project credentials](./deployment) before the last command.
+
 ```sh
-flaretask scan --cwd examples/nextjs-invoice
-flaretask build --cwd examples/nextjs-invoice --out ./build-preview
-flaretask deploy --cwd examples/nextjs-invoice
+npm exec -- flaretask scan
+npm exec -- flaretask build --out ./build-preview
+npm exec -- flaretask deploy
 ```
 
 Check `allTaskIds`, `trackedSourceFiles` and `diagnostics` in the scan result. Duplicate task IDs and restricted imports cause a nonzero exit. The build also checks that the bundle exports tasks. Without `--out`, it uses a directory under the system temporary folder. Deploy always performs a fresh local build.
@@ -98,10 +112,10 @@ The CLI does not automatically load your application's `.env` file. The file pas
 ## Local development and secret previews
 
 ```sh
-flaretask dev --cwd examples/nextjs-invoice
+npm exec -- flaretask dev --pull
 ```
 
-Press Ctrl+C to stop the runner and terminate local attempts. Start the control plane and publish a release separately. See [Runners](./runners).
+With `--pull`, the full CLI connects to an existing development pool. Start the control plane and publish a release separately. Press Ctrl+C to stop the runner and terminate local attempts. See [Runners](./runners).
 
 ```sh
 flaretask secrets sync --env-file .env.tasks --pools cloudflare --dry-run

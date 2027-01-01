@@ -70,14 +70,18 @@ Self-hosted tokens are bound to the runner, tenant and pool. Development runners
 
 ## Start the self-hosted Agent
 
-Run this from the workspace after `npm run build`. Inject the original `TASK_RUNNER_TOKEN` into the process through a secret manager. For persistent deployments, supervise the process and arrange for a restart after disconnection.
+On the runner host, install [@flaretask/agent](https://www.npmjs.com/package/@flaretask/agent) in a dedicated Node.js project. Use a secret manager to inject the original `TASK_RUNNER_TOKEN` when starting the Agent. For persistent deployments, supervise the process and arrange for a restart after disconnection.
+
+```sh
+npm install @flaretask/agent
+```
 
 ```sh
 export TASK_POOL_WS_URL=wss://tasks.example.com/v1/pools/self-hosted:render/connect
 export TASK_RUNNER_ID=render-01
 export TASK_RUNNER_SLOTS=2
 export TASK_RUNNER_MODE=process
-node apps/self-hosted-agent/dist/cli.js
+npm exec -- flaretask-agent start
 ```
 
 - The entry point starts automatically only when `TASK_POOL_WS_URL`, `TASK_RUNNER_ID` and `TASK_RUNNER_TOKEN` are all present.
@@ -98,13 +102,13 @@ The demo models one slot per server and waits for active tasks before removing a
 
 ## Start a development runner
 
-Inject `TASK_PLATFORM_DEV_TOKEN` through your secret manager. The project and environment must match the D1 record. Both `prod` and `production` are rejected.
+Install the [full CLI](./cli) in your task project. Inject `TASK_PLATFORM_DEV_TOKEN` through your secret manager. The project and environment must match the D1 record. Both `prod` and `production` are rejected.
 
 ```sh
 export TASK_PLATFORM_WS_URL=wss://tasks.example.com/v1/pools/dev:workbench/connect
 export TASK_PLATFORM_PROJECT_ID=proj_example
 export TASK_PLATFORM_ENV=dev
-flaretask dev
+npm exec -- flaretask dev --pull
 ```
 
 Publish a release containing the task ID in that environment first. Use a server SDK configured for the same environment and select the development pool by its full ID.

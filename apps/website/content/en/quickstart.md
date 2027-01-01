@@ -1,18 +1,18 @@
 # Run your first task
 
-Run a TypeScript task on your computer and inspect its result in the Dashboard. The starter includes the SDK, a local scheduler and a Node.js executor. You need no Cloudflare account or project key.
+Run a TypeScript task on your computer and inspect its result in the Dashboard. The starter includes the SDK, a local scheduler and a Node.js executor. You can run it without a Cloudflare account, a project key or Docker.
 
 ## Start the local project
 
-[Download the TypeScript starter](/flaretask-starter.zip) and extract the ZIP. Use Node.js 24 or a supported version starting at 22.19.0, with npm. Open a terminal in the folder that contains the extracted project.
+Use **Node.js 24** (minimum 22.19.0) and npm. Run these commands from the parent directory of your new project. Accept the prompt to install [create-flaretask](https://www.npmjs.com/package/create-flaretask) and press Enter to use the default `tour` template.
 
 ```sh
-cd flaretask-starter
-npm install
+npm create flaretask@latest my-jobs
+cd my-jobs
 npm run dev
 ```
 
-Installation downloads third-party dependencies. The FlareTask packages are included as npm workspaces. The first run starts a local Worker with Miniflare, builds the task, submits it and runs the bundle in a Node.js process. Keep the terminal open.
+The generator creates `my-jobs` and installs dependencies. If the folder already exists, choose a new name in both commands. The first run starts a local Worker with Miniflare, builds and submits the task, then executes it in Node.js. Keep the terminal open. To skip opening a browser, use `npm run dev -- --no-open`.
 
 ## Check the result
 
@@ -38,7 +38,7 @@ Run one command at a time from the starter directory.
 
 The tour submits eight thumbnail calculations by default, retries a failed task once, calls the daily handler directly and cancels a running job. When `tour.review` pauses, approve or reject the draft in the Dashboard or answer the terminal prompt. In one-shot mode, the tour sends a sample approval. Try `npm run tour -- --jobs 20` to submit a larger batch. See [the Dashboard guide](./dashboard).
 
-The [live playground](https://flaretask.dev/#playground) runs three fixed tasks in a shared Cloudflare deployment. Use sample numbers only. The architecture diagram illustrates how dispatch works. The downloaded project runs on your computer. To disable automatic browser opening, use `npm run dev -- --no-open`.
+The [live playground](https://flaretask.dev/#playground) runs three fixed examples on a shared Cloudflare deployment. Use sample numbers only. The tasks you launch with `npm run dev` run on your computer.
 
 ## Read the task
 
@@ -61,7 +61,21 @@ export const summary = schemaTask({
 })
 ```
 
-## Create a project from source
+## Other ways to start
+
+For just the report task, run `npm create flaretask@latest my-report -- --template basic`. This template omits `workers/tour.ts` and the `tour` command.
+
+### Download a ZIP
+
+[Download the TypeScript starter](/flaretask-starter.zip) and extract it. The archive includes the FlareTask workspaces. You still need network access to install third-party dependencies. From the parent directory, run these commands.
+
+```sh
+cd flaretask-starter
+npm install
+npm run dev
+```
+
+### Create a project from source
 
 If you already have the full FlareTask source, you can generate the same starter in a new sibling directory. Run these commands at the repository root. The generator builds the local packages, creates the directory and installs its dependencies.
 
@@ -72,8 +86,6 @@ cd ../my-flaretask
 npm run dev
 ```
 
-Choose `--template basic` for the report alone. That template omits the tour tasks and the `tour` command. Choose an unused directory. The generator leaves existing directories untouched.
-
 ## Inspect the bundle
 
 ```sh
@@ -82,7 +94,7 @@ npm run scan
 npm run build
 ```
 
-The scanner lists `report.summary` and the tour tasks. The build checks task exports and writes a manifest and separate code and dependency archives to `.flaretask/build/`. Use [the architecture guide](./concepts) to follow the run from submission through execution.
+The scanner lists `report.summary` and any tour tasks. The build checks task exports and writes a manifest and separate code and dependency archives to `.flaretask/build/`. Use [the architecture guide](./concepts) to follow the run from submission through execution.
 
 ## Connect a remote environment
 

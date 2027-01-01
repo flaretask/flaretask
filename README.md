@@ -2,6 +2,7 @@
 <h1 align="center">FlareTask</h1>
 <p align="center">
   <a href="https://github.com/flaretask/flaretask/actions/workflows/ci.yml"><img src="https://github.com/flaretask/flaretask/actions/workflows/ci.yml/badge.svg?branch=main" alt="Test FlareTask" /></a>
+  <a href="https://www.npmjs.com/package/create-flaretask"><img src="https://img.shields.io/npm/v/create-flaretask?label=npm" alt="create-flaretask on npm" /></a>
   <a href="https://github.com/flaretask/flaretask/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Developer_Preview-v0.2.0-ff602c" alt="Developer Preview 0.2.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-347d65" alt="MIT license" /></a>
 </p>
@@ -14,19 +15,24 @@ Use Cloudflare Containers for execution, or connect your own machines for worklo
 
 ## Run your first job
 
-**[Try a live task in your browser](https://flaretask.dev/#playground)**. Change the numbers in a report, schedule a delayed run or watch a retry. These jobs run in a shared Cloudflare playground, so use sample data only. [See how access is limited](apps/playground/README.md).
-
-Use **Node.js 24** (minimum 22.19.0) and npm. The local demo needs no account, API key or Docker. Only run code you trust.
-
-**[Download the starter ZIP](https://flaretask.dev/flaretask-starter.zip)**, extract it and open the `flaretask-starter` folder. The ZIP includes the SDK and CLI, so you can try the preview before the npm launch.
+Use **Node.js 24** (minimum 22.19.0) and npm. Accept the default **tour** template to try the local Dashboard, jobs and workflows. No Cloudflare account, API key or Docker required.
 
 ```sh
-npm install
+npm create flaretask@latest my-jobs
+cd my-jobs
 npm run dev
 ```
 
+The [project generator](https://www.npmjs.com/package/create-flaretask) creates a new folder and installs its dependencies. Your terminal prints a private Dashboard link. Open **report.summary** and look for `{"count":2,"mean":"2.50"}`.
+
+**[Try a live task in your browser](https://flaretask.dev/#playground)** to run a report, schedule a delayed job or watch a retry without installing anything. Use sample data only in this [shared Cloudflare playground](apps/playground/README.md).
+
 <details>
-<summary>Prefer Git? Create a project next to the checkout.</summary>
+<summary>Start from a ZIP or a Git checkout</summary>
+
+[Download the starter ZIP](https://flaretask.dev/flaretask-starter.zip), extract it and open the `flaretask-starter` folder. Run `npm install` and then `npm run dev`.
+
+Alternatively, build the starter from source and create a project next to the checkout.
 
 ```sh
 git clone https://github.com/flaretask/flaretask.git
@@ -43,16 +49,27 @@ For a quick check without creating a permanent project, run `npm run demo` in th
 
 ### Check your result
 
-1. Open the private Dashboard link printed by the terminal. Select **report.summary** and look for `{"count":2,"mean":"2.50"}`. The Dashboard opens automatically in an interactive terminal. Use `npm run dev -- --no-open` to skip that.
-2. Edit `trigger.ts`. Change `[2, 3]` to `[4, 8]` and save. Watch the new run return `6.00`. Watch mode republishes and submits on save, so use test inputs.
-3. Open the original run and choose **Rerun**. It creates a separate run with the original input. Edit the JSON to try different numbers. A rerun can repeat external effects.
-4. Press Ctrl+C and try `npm run tour`. Follow parallel jobs, recovery after a failed attempt, cancellation, and an approval that frees its execution slot while it waits.
+1. In `trigger.ts`, change `[2, 3]` to `[4, 8]` and save. Watch the new run return `6.00`. Watch mode republishes and submits on save, so use test inputs and only run code you trust.
+2. Open the original run and choose **Rerun**. It creates a separate run with the original input. Edit the JSON to try different numbers. A rerun can repeat external effects.
+3. Press Ctrl+C and try `npm run tour`. Follow parallel jobs, recovery after a failed attempt, cancellation, and an approval that frees its execution slot while it waits.
 
 For a bigger queue, try `npm run tour -- --jobs 100`. The jobs calculate thumbnail dimensions with a concurrency limit of four. `npm run reset` archives local history under `.flaretask/`. It leaves the remote deployment alone.
 
 ![FlareTask Dashboard with seven sample runs and a report waiting for approval](docs/assets/dashboard.png)
 
 *Dashboard with sample data. The run list and approval drawer are shown side by side.*
+
+## Add FlareTask to an existing app
+
+Install the [SDK](https://www.npmjs.com/package/@flaretask/sdk) in the server project that submits jobs. Add the [full CLI](https://www.npmjs.com/package/@flaretask/cli) where you build and deploy tasks.
+
+```sh
+npm install @flaretask/sdk
+npm install --save-dev @flaretask/cli
+npm exec -- flaretask help
+```
+
+Export a task from `workers/` or `src/trigger/`, then run `npm exec -- flaretask doctor` to check discovery. See [task configuration](https://flaretask.dev/docs/config) and the [CLI reference](https://flaretask.dev/docs/cli). Projects created with `npm create` already include the SDK, local runtime and a smaller CLI for the starter scripts.
 
 ## How a run travels
 
@@ -111,9 +128,10 @@ const run = await client.trigger<typeof greet>("welcome", { name: "FlareTask" })
 
 ## Deploy on Cloudflare
 
-From the source checkout, start with a **read-only preview**:
+Infrastructure setup runs from the [source checkout](https://github.com/flaretask/flaretask), separate from the generated task project. Start with a read-only preview in the repository root.
 
 ```sh
+npm ci
 npm run build
 npm run cloud -- plan --name my-jobs
 npm run cloud -- doctor --name my-jobs
@@ -121,7 +139,7 @@ npm run cloud -- doctor --name my-jobs
 
 [Follow the setup guide](docs/cloud-deployment.md) to pin an account, save the plan, provision resources, run a managed smoke test and rotate credentials. Cloud changes require explicit confirmation and may incur charges. Retain the deployment record for upgrades and cleanup.
 
-When the control plane is ready, supply the four `TASK_PLATFORM_*` values from its project credentials in your server environment. In the starter use `npm run deploy` and `npm run trigger`. This publishes a pinned release without moving your environment default. Remove the tour examples before publishing real work. The full workspace CLI can also promote a new default. See [deployment and rollback](apps/website/content/en/deployment.md).
+When the control plane is ready, supply the four `TASK_PLATFORM_*` values from its project credentials in your server environment. Remove the tour examples before publishing real work. In the starter, `npm run deploy` saves a release ID and `npm run trigger` pins the run to that release. The environment default stays in place. The full CLI sets a new release as the default when it creates one. See [deployment and rollback](apps/website/content/en/deployment.md).
 
 **Deployment scope** · Developer preview for one trusted team per installation. Child processes can access host resources. Keep untrusted workloads separate. Read [security boundaries](SECURITY.md) and [release readiness](ROADMAP.md) before production use.
 

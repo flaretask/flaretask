@@ -24,7 +24,7 @@ TypeScript checks the shape of `rows` at typed call sites. Add runtime validatio
 
 ## Validate input with Zod
 
-Add this definition to the same file. It uses synchronous validation with Zod 3 and supplies a default when the caller omits `decimals`. Declare `zod` as a direct dependency of your task project.
+Add this definition to the same file. It validates input synchronously and supplies a default when the caller omits `decimals`. The starter includes Zod 4. In an existing project, declare `zod` as a direct dependency. The SDK supports both Zod 3 and 4.
 
 ```ts
 import { schemaTask } from "@flaretask/sdk"

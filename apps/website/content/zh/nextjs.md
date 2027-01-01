@@ -4,6 +4,12 @@
 
 ## 准备项目
 
+在 Next.js 项目中安装[服务端 SDK](./trigger) 和 Zod。下文的报表示例会用 Zod 校验输入。
+
+```sh
+npm install @flaretask/sdk zod@4
+```
+
 按照[定义任务](./tasks)中的示例创建 `workers/report.ts` 并发布到目标环境。在 Next.js 服务端设置 `TASK_PLATFORM_API_URL` 和 `TASK_PLATFORM_API_KEY`。两个变量都保留在服务端，尤其不要为密钥添加 `NEXT_PUBLIC_` 前缀。如果通过入门项目发布，还需要将 `TASK_PLATFORM_RELEASE_ID` 设为 `.flaretask/release.json` 中的远端版本编号。
 
 示例通过应用自己的 `lib/reports.ts` 访问数据。在页面使用这个操作前，先提供两个函数。

@@ -4,9 +4,25 @@ FlareTask runs TypeScript tasks, retries failed work and resumes workflows after
 
 ## Start with a report
 
-[Run a live task](https://flaretask.dev/#playground) before installing anything. Change the numbers, schedule a report a few seconds ahead or follow a failed attempt through its retry. The run ID, logs and output come from the shared playground. Only enter sample data.
+Use Node.js 24 (minimum 22.19.0) and npm. Choose the default `tour` template when prompted.
 
-The [quickstart](./quickstart) runs `report.summary` and opens the Dashboard. To submit the same job from your server, [publish the task](./deployment) and [configure the SDK](./trigger). If the starter published it, set `TASK_PLATFORM_RELEASE_ID` to the remote release ID in `.flaretask/release.json`.
+```sh
+npm create flaretask@latest my-jobs
+cd my-jobs
+npm run dev
+```
+
+Open the Dashboard link in the terminal. The [quickstart](./quickstart) shows how to change the input to `report.summary` and watch the result update. You can also [run a live task in the browser](https://flaretask.dev/#playground). Use sample data only in that shared environment.
+
+## Trigger a task from an existing app
+
+Install the [SDK](https://www.npmjs.com/package/@flaretask/sdk) in your server project.
+
+```sh
+npm install @flaretask/sdk
+```
+
+[Publish the task](./deployment) and [configure the SDK](./trigger) with your control plane URL and project key. If the starter published it, set `TASK_PLATFORM_RELEASE_ID` to the remote release ID in `.flaretask/release.json`.
 
 ```ts
 import { tasks } from "@flaretask/sdk"
