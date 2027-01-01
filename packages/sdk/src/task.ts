@@ -1,0 +1,332 @@
+import {
+  parseDurationSec,
+  TaskManifestEntrySchema,
+  type DurationInput,
+  type MachinePreset,
+  type RetryPolicy,
+  type RuntimeProfile,
+} from "@flaretask/protocol";
+import type { z } from "zod";
+import {
+  triggerAndWaitTaskById,
+  triggerTaskById,
+  type TaskRunResult,
+  type TaskTypeCarrier,
+  type TriggerAndWaitOptions,
+  type TriggerHandle,
+  type TriggerOptions,
+} from "./client.js";
+import type { TaskRetryDefaults } from "./config.js";
+import type { TaskContext } from "./context.js";
+
+export interface ConcurrencyConfig<TInput> {
+  key: (input: TInput) => string;
+  limit: number;
+}
+
+export interface TaskQueueOptions {
+  name: string;
+  concurrencyLimit?: number;
+}
+
+export interface TaskQueue {
+  readonly __kind: "task_platform_queue";
+  readonly name: string;
+  readonly concurrencyLimit?: number;
+}
+
+/**
+ * Declares a named concurrency queue shared across one or more tasks.
+ *
+ * ```ts
+ * export const screenshotsQueue = queue({ name: "screenshots", concurrencyLimit: 1 });
+ * ```
+ */
+export function queue(options: TaskQueueOptions): TaskQueue {
+  if (!options.name || !/^[a-zA-Z0-9._:-]+$/.test(options.name)) {
+    throw new Error(
+      `Invalid queue name "${options.name}". Use alphanumeric, '.', '_', ':', or '-'.`
+    );
+  }
+  TaskManifestEntrySchema.shape.queueName.parse(options.name);
+  TaskManifestEntrySchema.shape.queueConcurrencyLimit.parse(options.concurrencyLimit);
+  return {
+    __kind: "task_platform_queue",
+    name: options.name,
+    concurrencyLimit: options.concurrencyLimit,
+  };
+}
+
+export interface CatchErrorResult {
+  /** Set true to stop retrying immediately and invoke `onFailure`. */
+  skipRetrying?: boolean;
+  /** Optional explicit timestamp for the next retry attempt. */
+  retryAt?: Date;
+}
+
+export interface TaskLifecycleHooks<TParsedInput, TOutput> {
+  onStartAttempt?: (params: { payload: TParsedInput; ctx: TaskContext }) => Promise<void> | void;
+  onSuccess?: (params: {
+    payload: TParsedInput;
+    output: TOutput;
+    ctx: TaskContext;
+  }) => Promise<void> | void;
+  onFailure?: (params: {
+    payload: TParsedInput;
+    error: unknown;
+    ctx: TaskContext;
+  }) => Promise<void> | void;
+  catchError?: (params: {
+    payload: TParsedInput;
+    error: unknown;
+    ctx: TaskContext;
+  }) => Promise<CatchErrorResult | void> | CatchErrorResult | void;
+}
+
+export interface TaskDefinitionOptions<TInput, TOutput>
+  extends TaskLifecycleHooks<TInput, TOutput> {
+  id: string;
+  runtime?: RuntimeProfile;
+  machine?: MachinePreset;
+  /** `"cloudflare"` (default managed pool) or `"self-hosted:<poolId>"` */
+  pool?: string;
+  queue?: TaskQueue;
+  requiredCaps?: string[];
+  /** Maximum duration in seconds or human string (e.g. `"30m"`, `"3d"`). */
+  maxDuration?: DurationInput;
+  /** Legacy alias for `maxDuration` in seconds. */
+  timeoutSec?: number;
+  leaseDurationSec?: number;
+  concurrency?: ConcurrencyConfig<TInput>;
+  /** Set `maxAttempts: 1` for at-most-once expensive/non-idempotent GPU or AI tasks. */
+  retry?: TaskRetryDefaults;
+  run: (input: TInput, ctx: TaskContext) => Promise<TOutput>;
+}
+
+export interface SchemaTaskDefinitionOptions<TSchema extends z.ZodTypeAny, TOutput>
+  extends TaskLifecycleHooks<z.output<TSchema>, TOutput> {
+  id: string;
+  schema: TSchema;
+  runtime?: RuntimeProfile;
+  machine?: MachinePreset;
+  pool?: string;
+  queue?: TaskQueue;
+  requiredCaps?: string[];
+  maxDuration?: DurationInput;
+  timeoutSec?: number;
+  leaseDurationSec?: number;
+  concurrency?: ConcurrencyConfig<z.output<TSchema>>;
+  retry?: TaskRetryDefaults;
+  run: (input: z.output<TSchema>, ctx: TaskContext) => Promise<TOutput>;
+}
+
+export interface DefinedTask<TInput = unknown, TOutput = unknown, TParsedInput = TInput>
+  extends TaskTypeCarrier<TInput, TOutput> {
+  readonly __kind: "task_platform_task";
+  readonly id: string;
+  readonly runtime: RuntimeProfile;
+  readonly machine: MachinePreset;
+  readonly pool: string;
+  readonly queue?: TaskQueue;
+  readonly requiredCaps: string[];
+  readonly timeoutSec: number;
+  readonly leaseDurationSec: number;
+  readonly concurrency?: ConcurrencyConfig<TParsedInput>;
+  readonly retry: RetryPolicy;
+  readonly schema?: z.ZodType<TParsedInput, z.ZodTypeDef, TInput>;
+  readonly onStartAttempt?: TaskLifecycleHooks<TParsedInput, TOutput>["onStartAttempt"];
+  readonly onSuccess?: TaskLifecycleHooks<TParsedInput, TOutput>["onSuccess"];
+  readonly onFailure?: TaskLifecycleHooks<TParsedInput, TOutput>["onFailure"];
+  readonly catchError?: TaskLifecycleHooks<TParsedInput, TOutput>["catchError"];
+  readonly run: (input: TParsedInput, ctx: TaskContext) => Promise<TOutput>;
+
+  /** Enqueues a new run of this task (automatically links `parentRunId` inside another task). */
+  trigger(payload: TInput, options?: TriggerOptions): Promise<TriggerHandle>;
+  /** Enqueues a run of this task and awaits its terminal result (`{ ok: true, output } | { ok: false, error }`). */
+  triggerAndWait(
+    payload: TInput,
+    options?: TriggerAndWaitOptions
+  ): Promise<TaskRunResult<TOutput>>;
+}
+
+export type AnyDefinedTask = DefinedTask<any, any, any>;
+
+function normalizeRetryPolicy(retry?: TaskRetryDefaults): RetryPolicy {
+  const initialDelayMs = retry?.initialDelayMs ?? retry?.minTimeoutInMs ?? 2_000;
+  const maxDelayMs = Math.max(
+    initialDelayMs,
+    retry?.maxDelayMs ?? retry?.maxTimeoutInMs ?? 120_000
+  );
+  return {
+    maxAttempts: retry?.maxAttempts ?? 3,
+    backoff: retry?.backoff ?? "exponential",
+    factor: retry?.factor ?? 2,
+    initialDelayMs,
+    maxDelayMs,
+    randomize: retry?.randomize ?? true,
+    disconnectGraceSec: retry?.disconnectGraceSec ?? 30,
+  };
+}
+
+function resolveTimeoutSec(maxDuration?: DurationInput, timeoutSec?: number): number {
+  if (maxDuration !== undefined) return parseDurationSec(maxDuration);
+  return timeoutSec ?? 300;
+}
+
+function validateTaskId(id: string): void {
+  TaskManifestEntrySchema.shape.id.parse(id);
+  if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+    throw new Error(`Invalid task id "${id}". Use alphanumeric, '.', '_', or '-'.`);
+  }
+}
+
+export function task<TInput = unknown, TOutput = unknown>(
+  options: TaskDefinitionOptions<TInput, TOutput>
+): DefinedTask<TInput, TOutput, TInput> {
+  validateTaskId(options.id);
+
+  const defined: DefinedTask<TInput, TOutput, TInput> = {
+    __kind: "task_platform_task",
+    id: options.id,
+    runtime: options.runtime ?? "node22-slim",
+    machine: options.machine ?? "basic",
+    pool: options.pool ?? "cloudflare",
+    queue: options.queue,
+    requiredCaps: options.requiredCaps ?? [],
+    timeoutSec: TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec)),
+    leaseDurationSec: TaskManifestEntrySchema.shape.leaseDurationSec.parse(options.leaseDurationSec),
+    concurrency: options.concurrency,
+    retry: TaskManifestEntrySchema.shape.retry.parse(normalizeRetryPolicy(options.retry)),
+    onStartAttempt: options.onStartAttempt,
+    onSuccess: options.onSuccess,
+    onFailure: options.onFailure,
+    catchError: options.catchError,
+    run: options.run,
+    trigger(payload, triggerOptions) {
+      return triggerTaskById<DefinedTask<TInput, TOutput, TInput>>(
+        options.id,
+        payload,
+        triggerOptions
+      );
+    },
+    triggerAndWait(payload, triggerOptions) {
+      return triggerAndWaitTaskById<DefinedTask<TInput, TOutput, TInput>>(
+        options.id,
+        payload,
+        triggerOptions
+      );
+    },
+  };
+
+  return defined;
+}
+
+/**
+ * Defines a task with runtime Zod payload validation.
+ * Invalid payloads fail immediately (`SCHEMA_VALIDATION_ERROR`, non-retryable).
+ */
+export function schemaTask<TSchema extends z.ZodTypeAny, TOutput = unknown>(
+  options: SchemaTaskDefinitionOptions<TSchema, TOutput>
+): DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>> {
+  validateTaskId(options.id);
+
+  const defined: DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>> = {
+    __kind: "task_platform_task",
+    id: options.id,
+    runtime: options.runtime ?? "node22-slim",
+    machine: options.machine ?? "basic",
+    pool: options.pool ?? "cloudflare",
+    queue: options.queue,
+    requiredCaps: options.requiredCaps ?? [],
+    timeoutSec: TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec)),
+    leaseDurationSec: TaskManifestEntrySchema.shape.leaseDurationSec.parse(options.leaseDurationSec),
+    concurrency: options.concurrency,
+    retry: TaskManifestEntrySchema.shape.retry.parse(normalizeRetryPolicy(options.retry)),
+    schema: options.schema,
+    onStartAttempt: options.onStartAttempt,
+    onSuccess: options.onSuccess,
+    onFailure: options.onFailure,
+    catchError: options.catchError,
+    run: options.run,
+    trigger(payload, triggerOptions) {
+      return triggerTaskById<DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>>>(
+        options.id,
+        payload,
+        triggerOptions
+      );
+    },
+    triggerAndWait(payload, triggerOptions) {
+      return triggerAndWaitTaskById<DefinedTask<z.input<TSchema>, TOutput, z.output<TSchema>>>(
+        options.id,
+        payload,
+        triggerOptions
+      );
+    },
+  };
+
+  return defined;
+}
+
+export interface ScheduledTaskPayload {
+  /** ISO-8601 scheduled fire timestamp. */
+  scheduledAt: string;
+  /** `Date` object parsed from `scheduledAt` (convenience alias). */
+  timestamp: Date;
+  timezone: string;
+  scheduleId?: string;
+}
+
+export type CronConfig =
+  | string
+  | {
+      pattern: string;
+      /** IANA timezone name, e.g. `"Asia/Shanghai"`, `"America/New_York"`, `"UTC"`. */
+      timezone?: string;
+    };
+
+export interface ScheduledTaskOptions<TOutput>
+  extends Omit<TaskDefinitionOptions<ScheduledTaskPayload, TOutput>, "concurrency"> {
+  cron: CronConfig;
+  /** IANA timezone (used when `cron` is a plain string). Defaults to `"UTC"`. */
+  timezone?: string;
+}
+
+export interface DefinedScheduledTask<TOutput = unknown>
+  extends DefinedTask<ScheduledTaskPayload, TOutput, ScheduledTaskPayload> {
+  readonly schedule: {
+    readonly cron: string;
+    readonly timezone: string;
+  };
+}
+
+export const schedules = {
+  task<TOutput = unknown>(options: ScheduledTaskOptions<TOutput>): DefinedScheduledTask<TOutput> {
+    const cronExpr = typeof options.cron === "string" ? options.cron : options.cron.pattern;
+    const timezone =
+      (typeof options.cron === "string" ? options.timezone : options.cron.timezone) ??
+      options.timezone ??
+      "UTC";
+
+    const base = task<ScheduledTaskPayload, TOutput>({
+      ...options,
+      run: async (rawInput, ctx) => {
+        const scheduledAt = rawInput?.scheduledAt ?? new Date().toISOString();
+        const normalized: ScheduledTaskPayload = {
+          scheduledAt,
+          timestamp: rawInput?.timestamp instanceof Date ? rawInput.timestamp : new Date(scheduledAt),
+          timezone: rawInput?.timezone ?? timezone,
+          scheduleId: rawInput?.scheduleId,
+        };
+        return options.run(normalized, ctx);
+      },
+    });
+
+    return {
+      ...base,
+      schedule: {
+        cron: cronExpr,
+        timezone,
+      },
+    };
+  },
+};

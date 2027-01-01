@@ -1,0 +1,44 @@
+{
+  "name": "@flaretask/protocol",
+  "version": "0.2.0",
+  "homepage": "https://flaretask.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flaretask/flaretask.git",
+    "directory": "packages/protocol"
+  },
+  "bugs": {
+    "url": "https://github.com/flaretask/flaretask/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./archive": {
+      "types": "./dist/archive.d.ts",
+      "default": "./dist/archive.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "node ../../scripts/prepare-package.mjs"
+  },
+  "dependencies": {
+    "zod": "^3.24.1"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

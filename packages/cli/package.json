@@ -1,0 +1,44 @@
+{
+  "name": "@flaretask/cli",
+  "version": "0.2.0",
+  "homepage": "https://flaretask.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flaretask/flaretask.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/flaretask/flaretask/issues"
+  },
+  "type": "module",
+  "bin": {
+    "flaretask": "./dist/index.js",
+    "task-cli": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "cli": "tsx src/index.ts",
+    "prepack": "node ../../scripts/prepare-package.mjs"
+  },
+  "dependencies": {
+    "@flaretask/protocol": "0.2.0",
+    "@flaretask/sdk": "0.2.0",
+    "esbuild": "^0.24.2",
+    "tsx": "^4.19.2",
+    "@flaretask/agent": "0.2.0",
+    "create-flaretask": "0.2.0"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
