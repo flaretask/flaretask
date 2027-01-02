@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { article, pages, slugs, loc, fire, shell, esc } from "./theme.mjs"
-import { front, documentation, examples, changes, quickstartCommands } from "./pages.mjs"
+import { front, documentation, examples, changes, onePageGuide, quickstartCommands } from "./pages.mjs"
 import { landscape } from "./landscape.mjs"
 import { buildStarter } from "./starter.mjs"
 
@@ -63,6 +63,13 @@ for (const zh of [false, true]) {
     ),
     front(zh),
     "home",
+  )
+  save(
+    "/guide",
+    t("5-Minute One-Page Guide", "5 分钟一页通") + " · FlareTask",
+    t("Everything in FlareTask on one page: local dev, typed tasks, queues, workflows, Cloudflare deploy, self-hosted runners and limits.", "一页读完 FlareTask 全貌：本地开发、强类型任务、队列工作流、Cloudflare 部署、自有服务器与工程边界。"),
+    onePageGuide(zh),
+    "guide",
   )
   save(
     "/examples",

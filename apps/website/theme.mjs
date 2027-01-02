@@ -217,6 +217,7 @@ export function shell({ zh, path, title, desc, body, kind, origin }) {
   const url = path === "/" ? home : l(path)
   const links = [
     [home + "#platform", t("Platform", "平台能力"), "home"],
+    [l("/guide"), t("5-Min Guide", "一页通"), "guide"],
     [doc(), t("Docs", "文档"), "docs"],
     [l("/examples"), t("Examples", "示例"), "examples"],
     [l("/changelog"), t("Changelog", "更新日志"), "changelog"],
@@ -252,7 +253,8 @@ ${[
   [
     t("Product", "产品"),
     [home + "#how-it-works", t("How it works", "工作原理")],
-    ...links.filter((_, i) => i !== 1),
+    [home + "#limits", t("Limits & guarantees", "边界与保障")],
+    ...links.filter((_, i) => i !== 2),
   ],
   [
     t("Developers", "开发者"),

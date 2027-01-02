@@ -10,7 +10,7 @@ const files = fs
   .map((p) => p.replaceAll("\\", "/"))
   .filter((f) => fs.statSync(path.join("dist", f)).isFile())
 const pages = files.filter((f) => f.endsWith(".html"))
-assert.equal(pages.length, (slugs.length + 3) * 2 + 2)
+assert.equal(pages.length, (slugs.length + 4) * 2 + 2)
 const read = (f) => fs.readFileSync("dist/" + f, "utf8")
 const create = "npm create flaretask@latest my-jobs"
 const quickstart = [create, "cd my-jobs", "npm run dev"].join("\n")
@@ -24,9 +24,15 @@ for (const lang of ["", "zh/"]) {
     assert.ok(home.includes('href="https://github.com/flaretask/' + slug + '"'), "Missing GitHub link: " + slug)
   }
   assert.ok(home.includes('href="#playground"'))
+  assert.ok(home.includes('id="limits"'))
+  assert.ok(home.includes('class="plain-steps managed-steps"'))
+  assert.ok(home.includes('class="spec-strip"'))
   assert.ok(home.includes("<code>" + create + "</code>"))
   assert.ok(home.includes('href="https://www.npmjs.com/package/create-flaretask"'))
   assert.ok(home.includes('href="/flaretask-starter.zip" download'))
+  const onePage = read(lang + "guide.html")
+  assert.ok(onePage.includes('id="g-local"') && onePage.includes('id="g-limits"'))
+  assert.ok(onePage.includes("data-code-tabs"))
   const examples = read(lang + "examples.html")
   assert.ok(examples.includes('href="https://github.com/flaretask/examples"'))
   for (const html of [home, examples]) {

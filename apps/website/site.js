@@ -375,3 +375,26 @@ if (run) {
   check.onclick = () => follow(active)
   render(active)
 }
+
+for (const group of all("[data-code-tabs]")) {
+  const buttons = all("[data-tab]", group)
+  const panels = all("[data-tab-panel]", group)
+  buttons.forEach((btn) => {
+    btn.onclick = () => {
+      const idx = btn.dataset.tab
+      buttons.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)))
+      panels.forEach((p) => { p.hidden = p.dataset.tabPanel !== idx })
+    }
+  })
+}
+
+if (document.body.classList.contains("guide")) {
+  const links = all(".guide-sidebar a[href^='#']")
+  const sections = links.map((a) => q(a.getAttribute("href"))).filter(Boolean)
+  const syncGuideNav = () => {
+    const pos = Math.max(0, sections.filter((s) => s.getBoundingClientRect().top < 170).length - 1)
+    links.forEach((a, i) => a.classList.toggle("active", i === pos))
+  }
+  addEventListener("scroll", syncGuideNav, { passive: true })
+  syncGuideNav()
+}
