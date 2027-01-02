@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { RunIdSchema } from "./ids.js";
-import { TargetArchSchema, RuntimeProfileSchema } from "./manifest.js";
+import { MachinePresetSchema, TargetArchSchema, RuntimeProfileSchema } from "./manifest.js";
 
 /**
  * Claim-Check payload representation:
@@ -50,6 +50,7 @@ export const StructuredTaskErrorSchema = z.object({
   message: z.string(),
   stack: z.string().optional(),
   retryable: z.boolean().default(true),
+  retryAtMs: z.number().int().positive().optional(),
   exitCode: z.number().int().optional(),
 });
 export type StructuredTaskError = z.infer<typeof StructuredTaskErrorSchema>;
@@ -91,6 +92,7 @@ export const ExecutePayloadSchema = z.object({
   slotId: z.string().min(1),
   idempotencyKey: z.string().min(1),
   runtimeProfile: RuntimeProfileSchema,
+  machine: MachinePresetSchema.default("basic").optional(),
   /** Absent in `dev` mode (local source hot-reload). */
   bundles: z
     .object({
@@ -236,7 +238,7 @@ export const LogEntrySchema = z.object({
   ts: z.number().int(),
   stream: z.enum(["stdout", "stderr", "sdk"]),
   level: z.enum(["debug", "info", "warn", "error"]).default("info"),
-  message: z.string(),
+  message: z.string().max(32_768),
   meta: z.record(z.string(), z.unknown()).optional(),
 });
 export type LogEntry = z.infer<typeof LogEntrySchema>;

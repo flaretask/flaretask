@@ -26,6 +26,8 @@ const library = [
   "",
   ...quickstartCommands.split("\n").map(command => "    " + command),
   "",
+  "After the local result of 2.50, stop with Ctrl+C. For a guided Cloudflare deployment, see the Deploy to Cloudflare guide before running npm run deploy. Cloudflare charges may apply.",
+  "",
   "For an existing project, install @flaretask/sdk and add @flaretask/cli as a development dependency.",
 ]
 
@@ -100,9 +102,10 @@ for (const zh of [false, true]) {
     for (let i = 0; i < parts.length; i++) {
       const [, heading] = toc[i - 1] || []
       const text = parts[i]
-        // Keep installation commands searchable without indexing whole code examples.
+        // Keep first-run commands searchable without indexing whole code examples.
         .replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) =>
-          " " + code.split("\n").filter(line => /^npm (create|install) /.test(line)).join(" ") + " ")
+          " " + code.split("\n").filter(line => /^npm (create|install|run) /.test(line)).join(" ") + " ")
+        .replace(/\[!(?:TIP|NOTE|WARNING|DETAILS)\]\s*/g, "")
         .replace(/[#`*|]/g, "")
         .replace(/\s+/g, " ")
         .trim()

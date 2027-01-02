@@ -1,76 +1,106 @@
-# 并发、延迟和幂等
+# 并发、延迟与防重
 
-给共享资源设置队列上限，用并发键隔离不同客户的工作，用幂等键识别重复提交。三个设置可以一起使用，分别控制同时执行的数量、按业务对象排队的方式和重复请求的处理。
+在实际业务里，光能把任务丢到后台还不够，你很快会遇到三个现实问题——FlareTask 分别用三个简单的选项帮你解决：
+1. **共享队列限流（`queue`）** —— 第三方 AI 接口或数据库扛不住同时 100 个请求？限制该队列最多同时跑几个任务。
+2. **按客户隔离并发（`concurrency`）** —— 某个大客户一口气传了 200 个文件，不能让他把其他普通用户的任务全堵死！限制每个客户同一时刻只能跑 1 个。
+3. **一次性延迟（`delay`）与防重提交（`idempotencyKey`）** —— 用户注册 24 小时后再发回访邮件，以及防止用户手快连点两次按钮扣两次费。
 
-## 限制共享队列和单个客户的并发
+## 1. 限制总并发与单客户并发
 
-下面的任务允许最多四个索引任务同时执行，同一工作区每次只处理一个操作。把任务定义放在 `workers/indexing.ts`。
+假设你的文档索引任务调用的外部 AI 接口总共只允许 4 个并发，同时你希望同一个工作区（`workspaceId`）内部的任务严格按顺序一个个跑：
 
 ```ts
 import { queue, task } from "@flaretask/sdk"
 
-type Batch = { workspaceId: string, documentIds: string[] }
+type IndexInput = { workspaceId: string; documentIds: string[] }
 
-export const indexing = queue({ name: "indexing", concurrencyLimit: 4 })
+// 多个不同的任务如果共用同一个外部接口，可以导入并复用同一个 queue 对象
+export const aiQueue = queue({ name: "ai-indexing", concurrencyLimit: 4 })
 
 export const indexBatch = task({
   id: "index.batch",
-  queue: indexing,
-  concurrency: { key: (input: Batch) => input.workspaceId, limit: 1 },
-  async run(input: Batch) {
-    return { uniqueIds: [...new Set(input.documentIds)] }
+  queue: aiQueue,
+  concurrency: {
+    key: (input: IndexInput) => `workspace:${input.workspaceId}`,
+    limit: 1,
+  },
+  async run(input: IndexInput) {
+    return { indexedCount: new Set(input.documentIds).size }
   },
 })
 ```
 
-在提交端显式传入 `concurrencyKey`。当前构建器只把 `concurrency.limit` 写入发布清单，控制面不会执行定义中的 `key` 函数。
+### 触发任务时如何传递单客户并发键
 
-```ts
-import { tasks, type TaskPayload } from "@flaretask/sdk"
-import type { indexBatch } from "./workers/indexing"
-
-export async function enqueueBatch(batchId: string, input: TaskPayload<typeof indexBatch>) {
-  return tasks.trigger<typeof indexBatch>("index.batch", input, {
-    concurrencyKey: "index:" + input.workspaceId,
-    idempotencyKey: "index.batch:" + input.workspaceId + ":" + batchId,
-    idempotencyKeyTTL: "24h",
-  })
-}
-```
-
-队列名支持英文字母、数字、点、下划线、冒号和连字符。多个任务可以使用同一份 `queue` 定义。队列和按键上限的可配置范围均为 1 到 10000。
-
-调度器同时检查两个上限。已分配、运行中和正在取消的记录占用名额，`retry_wait` 状态和处于 `waiting` 的[工作流](./workflows)都会释放队列及并发键名额。重新排队时再次竞争名额。等待期间，其他使用同一并发键的运行可以执行。计数范围是同一项目、环境和调度分片，名称或键相同的不同任务会共享计数。多分片部署中请勿把它当作全局锁。队列控制并发数，无法保证每秒调用多少次。
-
-触发时可用 `queue: "indexing"` 或 `queue: indexing` 覆盖默认队列。控制面根据发布清单里的同名队列查找上限。任意新名称不会自动继承原队列上限，建议为所有同名队列复用一个定义。
-
-## 延迟到指定时间
+- **直接调任务对象 `indexBatch.trigger(input)`**：SDK 会自动运行你定义的 `concurrency.key(input)` 函数，无需手动传键！
+- **按字符串 ID 调 `tasks.trigger("index.batch", input, ...)`**（例如在独立的 Next.js 仓库里调用）：在第三个参数里显式传一下 `concurrencyKey` 即可：
 
 ```ts
 import { tasks } from "@flaretask/sdk"
 
-const input = { rows: [1, 3] }
-await tasks.trigger("report.summary", input, { delay: "1h30m" })
-
-const tomorrow = new Date(Date.now() + 86_400_000)
-await tasks.trigger("report.summary", input, { runAt: tomorrow, tags: ["report"] })
+await tasks.trigger(
+  "index.batch",
+  { workspaceId: "ws_42", documentIds: ["doc_1", "doc_2"] },
+  {
+    concurrencyKey: "workspace:ws_42",
+    idempotencyKey: "index:ws_42:batch_99",
+  },
+)
 ```
 
-`delay` 支持秒数、`"500ms"`、`"25s"`、`"2m"`、`"24h"`、`"3d"`、`"1w"` 和组合时长，也接受 `Date` 或 ISO 时间。`runAt` 适合表达固定时刻。旧字段 `delaySec` 按整数秒计算。一次请求只设置一个时间字段。
+> [!TIP] 排队和休眠不会浪费资源
+> 超出并发上限的任务会在 `queued` 状态安心排队，不消耗重试次数。更贴心的是，处于失败等待重试（`retry_wait`）或[工作流休眠等待](./workflows)（`waiting`）的任务会自动**让出并发名额**，让其他任务先跑！
 
-到期时运行进入可调度状态，实际开始时间还取决于容量和并发限制。已过去的时间会立即进入排队流程。通过 [`runs.list`](./runs) 的 `DELAYED` 筛选器查询待执行任务。周期任务使用 [Cron](./schedules)。
+## 2. 一次性延迟执行（`delay` 或 `runAt`）
 
-## 选择幂等键
+想在用户注册 24 小时后发一封新手引导邮件，或者在下单 30 分钟未付款时自动关闭订单？触发任何普通任务时加上 `delay` 或 `runAt` 即可：
 
-同一项目和环境中，为同一个业务事件构造稳定的键，例如 `index.batch:workspace-7:batch-12`。重试请求要保持任务 ID 和序列化后的输入完全一致。
+```ts
+import { tasks } from "@flaretask/sdk"
 
-| 情况 | 结果 |
+// 从现在起推迟 24 小时执行
+await tasks.trigger("email.followup", { userId: "u_123" }, {
+  delay: "24h",
+  tags: ["onboarding"],
+})
+
+// 或者指定一个准确的未来时间点执行
+const launchDate = new Date("2027-02-01T09:00:00Z")
+await tasks.trigger("campaign.announce", { campaignId: "feb-launch" }, {
+  runAt: launchDate,
+})
+```
+
+- `delay` 支持 `"500ms"`、`"30s"`、`"15m"`、`"24h"`、`"7d"`、组合时长 `"1h30m"` 或秒数。
+- 如果在到期前用户已经付款、不需要再跑这个延迟任务了，只需用保存下来的 `runId` 调用 [`await runs.cancel(runId)`](./runs) 就能随时取消！
+- 如果是「每天早上 9 点」这种周期性重复任务，请看[定时任务（Cron）](./schedules)。
+
+## 3. 防止连点与重复提交（`idempotencyKey`）
+
+用户手快连点两次按钮、手机弱网自动重发请求，或者 Stripe / 微信支付重复推送了同一条 Webhook，都很容易触发两次任务。只要传入一个跟业务单号绑定的 `idempotencyKey`（防重幂等键），FlareTask 就能保证同一件事只创建一条运行：
+
+```ts
+const handle = await tasks.trigger(
+  "invoice.generate",
+  { orderId: "ord_881" },
+  {
+    idempotencyKey: "invoice:ord_881",
+    idempotencyKeyTTL: "7d",
+  },
+)
+
+if (handle.deduplicated) {
+  console.log("之前已经提交过了，直接复用原运行编号:", handle.runId)
+}
+```
+
+| 传入 `idempotencyKey` 时的各种情况 | 平台如何处理 |
 | --- | --- |
-| 省略键 | 每次提交使用新键 |
-| 键有效，任务和输入相同，原记录仍在 | 返回原 `runId` 和版本，`deduplicated` 为 `true` |
-| 键有效，任务不同或输入哈希不同 | 请求失败，HTTP 409，`IDEMPOTENCY_CONFLICT` |
-| 键过期 | 可创建新运行，原运行仍可能在执行 |
+| 不传 `idempotencyKey` | 每次调用都创建一条全新的运行 |
+| 有效期内**键相同 + 任务与参数完全一致** | 不重复执行，直接返回原来的 `runId`（`deduplicated: true`） |
+| 有效期内**键相同，但任务名或 JSON 参数变了** | 返回 `409 IDEMPOTENCY_CONFLICT` 报错，防止代码写串了键名导致悄悄拿到旧数据 |
+| 超过有效期（默认记 `7d`，最长 `365d`） | 允许创建新运行 |
 
-幂等期从创建运行时起算，默认 7 天。`idempotencyKeyTTL` 支持时长字符串或秒数，`idempotencyKeyTtlSec` 直接传整数秒，最多 365 天。在幂等期结束前，调度器会保留原运行记录，即使超过常规保留期。长期防重请把业务唯一约束保留在自己的数据库中。
-
-输入哈希基于 JSON 序列化结果，对象字段顺序不同也可能造成冲突。更改标签、延迟或队列不会更新已存在的运行。需要改期时，确认原运行已取消，再使用新键提交。
+> [!DETAILS] 进阶说明：多分片调度与下游业务幂等
+> - **单分片默认配置与高吞吐多分片**：一键引导部署默认使用单调度分片，队列与客户并发上限在整个环境内精确计数。如果大型自建环境开启了多调度分片，平台会自动把相同 `concurrencyKey` 或同名队列路由到同一分片；请勿单纯把队列并发上限当作跨业务的分布式全局互斥锁。
+> - **数据库与扣款接口自身的防重**：`idempotencyKey` 负责拦截**重复提交**；而如果任务跑到一半容器断网自动重试，`run()` 会重新执行。因此涉及真实扣款或写库时，建议把 `ctx.idempotencyKey` 或订单唯一号一并传给支付接口或数据库唯一索引，做到双重保险。

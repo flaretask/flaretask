@@ -1,76 +1,125 @@
-# Runtime secrets
+# Call external APIs & manage secrets
 
-FlareTask stores runtime variables by project and environment. Specify the execution pools allowed to receive each secret and access its value through `process.env` inside your task.
+Real background jobs almost always talk to outside services—sending transactional emails with Resend, generating text or embeddings with OpenAI, or syncing data to Supabase.
 
-## Choose a scope
+Because your tasks execute inside Cloudflare Containers (not on your Next.js server), **variables in your website’s `.env.local` are not automatically copied to Cloudflare**. Instead, you store task API keys once as **FlareTask runtime secrets**, and FlareTask injects them into `process.env` whenever your task runs.
 
-| Setting | Pools that receive the secret |
-| --- | --- |
-| `--pools cloudflare` | Managed pool only |
-| `--pools self-hosted:render` | The specified self-hosted pool only |
-| `--pools cloudflare,self-hosted:render` | Both named pools |
-| Omit `--pools` or send `allowedPools: null` | All nondevelopment pools in this project environment |
-| Send `allowedPools: []` through the API | No pools |
+## 1. Add an API key to your cloud project
 
-Pool IDs match exactly. The platform withholds stored secrets from `dev:*` runners even if you list them explicitly. Other tasks running in the same pool and project environment can also receive the value. Use separate pools for tasks with different trust requirements.
+Let’s add a `RESEND_API_KEY` (or `OPENAI_API_KEY`). You can do this in the browser or from your terminal:
 
-## Preview and sync
+### Option A: Add it in the Dashboard *(easiest)*
 
-Create a dedicated `.env.tasks` file containing only variables your tasks need. Exclude it from version control. Keep deployment API keys, runner tokens and the control plane signing secret out of this file.
-
-```dotenv
-RECEIPT_REGION=eu
-export RECEIPT_PREFIX="Invoice #"
-```
-
-Set `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` for the target environment in your shell. Run the preview first, review the names in `synced`, then run the second command.
+1. Inside your task project (`my-jobs` or your app repo), open the cloud Dashboard:
 
 ```sh
-flaretask secrets sync --env-file .env.tasks --pools self-hosted:render --dry-run
-flaretask secrets sync --env-file .env.tasks --pools self-hosted:render
+npm run dashboard
 ```
 
-The preview parses the local file without checking remote credentials or pool IDs. Sync writes one variable at a time and replaces both the value and pool permissions of an existing name. If the operation stops on an error, earlier writes remain in place. Omitting a name from the file does not delete the stored value.
+*(If you installed `@flaretask/cli` in an existing app, run `npx flaretask dashboard`.)*
+2. Open the **Secrets** tab.
+3. Enter the variable name (for example `RESEND_API_KEY`), paste the secret value, and click **Save**.
 
-Names must match `[A-Za-z_][A-Za-z0-9_]*`. The parser accepts blank lines, comments, `export`, single quotes and double quotes. Double-quoted values support `\n`, `\r` and `\t` escapes. The last occurrence of a name wins. Invalid lines are skipped. Avoid multiline values and variable expansion.
+Your Cloudflare tasks can read `process.env.RESEND_API_KEY` immediately—no redeploy needed!
 
-## Read a secret inside a task
+### Option B: Sync a `.env.tasks` file from the terminal
+
+Have several keys to upload at once? Create a dedicated `.env.tasks` file (and add `.env.tasks` to `.gitignore` so you never commit secrets):
+
+```dotenv
+RESEND_API_KEY=re_your_api_key
+OPENAI_API_KEY=sk_your_api_key
+```
+
+Preview the variable names first with `--dry-run`, then upload them to your `cloudflare` pool:
+
+```sh
+npx flaretask secrets sync --env-file .env.tasks --pools cloudflare --dry-run
+npx flaretask secrets sync --env-file .env.tasks --pools cloudflare
+```
+
+> [!TIP] No extra environment setup needed
+> Inside a project deployed with `npm run deploy` (or `npx flaretask deploy`), `flaretask secrets` commands automatically find your cloud connection in `.flaretask/`.
+
+## 2. Call an external API inside a task
+
+Create `workers/email.ts` and read `process.env.RESEND_API_KEY` **inside `run()`**:
 
 ```ts
-import { AbortTaskRunError, task } from "@flaretask/sdk"
+import { AbortTaskRunError, schemaTask } from "@flaretask/sdk"
+import { z } from "zod"
 
-export const checkReceiptConfig = task({
-  id: "receipt.check-config",
-  pool: "self-hosted:render",
-  async run() {
-    if (!process.env.RECEIPT_REGION) {
-      throw new AbortTaskRunError("Missing RECEIPT_REGION")
+export const sendWelcomeEmail = schemaTask({
+  id: "email.welcome",
+  schema: z.object({
+    to: z.string().email(),
+    name: z.string().min(1),
+  }),
+  retry: { maxAttempts: 3, initialDelayMs: 2000 },
+  async run({ to, name }, ctx) {
+    const apiKey = process.env.RESEND_API_KEY
+    if (!apiKey) {
+      throw new AbortTaskRunError("Missing RESEND_API_KEY in FlareTask secrets")
     }
-    return { configured: true }
+
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: "hello@yourdomain.com",
+        to,
+        subject: `Welcome, ${name}!`,
+        html: `<p>Glad to have you onboard, ${name}.</p>`,
+      }),
+      signal: ctx.signal,
+    })
+
+    if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+      // 4xx config/address error: fail fast instead of wasting retries
+      throw new AbortTaskRunError(`Resend rejected request (${res.status})`)
+    }
+    if (!res.ok) {
+      // 429 or 5xx: throw a normal Error so FlareTask retries automatically!
+      throw new Error(`Resend temporary error (${res.status})`)
+    }
+
+    const data = (await res.json()) as { id: string }
+    ctx.logger.info("Welcome email sent", { emailId: data.id })
+    return { emailId: data.id }
   },
 })
 ```
 
-Read configuration in `run` so that importing the module at build time does not require production credentials. Return only the result of the configuration check. Keep secret values out of logs, error messages and task output.
+Notice two beginner-friendly superpowers in that snippet:
+- **Always read `process.env` inside `run()`** rather than at the top of the file. `flaretask build` imports your task files on your computer to check exports—reading keys inside `run()` means builds never fail when production secrets aren’t on your laptop.
+- **`AbortTaskRunError` vs `new Error()`**: Throwing `AbortTaskRunError` stops immediately (great for a missing API key or bad email address), whereas throwing a normal `Error` tells FlareTask to automatically wait and retry on rate limits (`429`) or temporary `5xx` hiccups!
 
-## Inspect and delete
+## 3. How secrets work during local `npm run dev`
+
+For safety, FlareTask **never downloads cloud secrets back to local development runners**. When testing locally on your laptop:
+- Tasks run in a local Node.js process that inherits your terminal’s own environment variables.
+- Put your **test/sandbox** API keys in a local `.env.dev` file and start dev with `NODE_OPTIONS="--env-file=.env.dev" npm run dev` (or export the test variable in your terminal before running `npm run dev`).
+
+## 4. List, update or restrict secrets
+
+You can view stored secret names anytime (values are encrypted with AES-256-GCM and never echoed back):
 
 ```sh
-curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/secrets"
+npx flaretask secrets list
+npx flaretask secrets set RESEND_API_KEY --from-env RESEND_API_KEY
 ```
 
-The list returns only `name`, `allowedPools` and `updatedAtMs`. To update one secret, send `PUT /v1/secrets/{name}` with a JSON object containing a string `value` and optional `allowedPools`. Specify the intended authorization scope on every update.
-
-After confirming that no task depends on the variable, remove it by name.
-
-```sh
-curl -fsS -X DELETE -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/secrets/RECEIPT_REGION"
-```
-
-## Rotation and recovery
-
-The control plane encrypts values with AES-256-GCM using a key derived from `JWT_SIGNING_SECRET`. D1 stores the ciphertext and a random IV. Authorized managed and self-hosted runners can access the plaintext. The Supervisor passes it to the task child process over standard input.
-
-Updating or deleting a secret cannot recall values already delivered. Queued tasks may also hold cached values. To rotate a third-party credential, sync a new value and run a verification task before retiring the old credential. If a value leaks, revoke it immediately at its issuer. Before changing the control plane signing secret, plan to migrate or reimport stored values so they remain decryptable.
+> [!DETAILS] Advanced: restricting secrets to self-hosted pools & deleting secrets
+> If you later connect [self-hosted servers](./runners) alongside Cloudflare Containers, you can control which execution pool is allowed to receive each secret:
+>
+> | `--pools` setting | Who receives the secret |
+> | --- | --- |
+> | `--pools cloudflare` | Cloudflare Containers only |
+> | `--pools self-hosted:gpu` | Only runners in `self-hosted:gpu` |
+> | `--pools cloudflare,self-hosted:gpu` | Both named pools |
+> | Omit `--pools` | All non-development pools in this project environment |
+>
+> To delete a secret permanently, use the **Secrets** tab in `npm run dashboard` or call `DELETE /v1/secrets/<NAME>` via the [Secrets HTTP API](./http-releases). Rotating a key updates future attempts; already-running attempts finish with the environment they started with.

@@ -7,7 +7,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function fixture(mode: "managed" | "legacy" | "local" = "managed") {
+function fixture(mode: "managed" | "legacy" | "local" = "managed", managedBase?: string) {
   let active: Record<string, number> = {};
   let alarm: number | undefined;
   const storage = {
@@ -36,6 +36,7 @@ function fixture(mode: "managed" | "legacy" | "local" = "managed") {
       blockConcurrencyWhile: (fn: () => Promise<unknown>) => fn() } as never,
     {
       DEFAULT_SLEEP_AFTER_SEC: "20",
+      MANAGED_BASE_IMAGE: managedBase,
       JWT_SIGNING_SECRET: "unit-test-only",
       CONTROL_PLANE_CALLBACK_URL: "https://control.test",
       LOCAL_SUPERVISOR_URL: "http://localhost:12345/",
@@ -58,6 +59,12 @@ function fixture(mode: "managed" | "legacy" | "local" = "managed") {
 }
 
 describe("ManagedInstanceDO", () => {
+  it("boots the operator-selected built-in image without a registry or image bindings", async () => {
+    const f = fixture("managed", "cloudflare/debian-trixie");
+    f.container.images = {};
+    expect((await f.execute("first")).status).toBe(202);
+    expect(f.container.start).toHaveBeenCalledWith(expect.objectContaining({ image: "cloudflare/debian-trixie" }));
+  });
   it("shares one signed boot and tracks interleaved attempts until the last finish", async () => {
     const f = fixture();
     expect(await (await f.status()).json()).toEqual({ running: false });

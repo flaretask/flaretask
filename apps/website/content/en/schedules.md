@@ -1,69 +1,95 @@
-# Schedules and time zones
+# Scheduled jobs (Cron)
 
-Use `schedules.task` for recurring work. Define the Cron expression and time zone with the task. FlareTask synchronizes schedules when the default release changes. The scheduler uses [Durable Object alarms](https://developers.cloudflare.com/durable-objects/api/alarms/) to wake up for scheduled work.
+Need a task to run automatically every morning at 9:00 AM, every 5 minutes, or on the 1st of every month? Use `schedules.task()` with a Cron expression and your time zone—no external Cron service required.
 
-## Run at 9 AM on weekdays
+> [!TIP] Only need a one-time delay (like "send 24 hours after signup")?
+> You don't need a Cron schedule for that! Trigger any normal task with `{ delay: "24h" }` instead—see [Concurrency & delays](./queues).
 
-Export this task from `workers/digest.ts`. It uses the scheduled time to calculate the date in Shanghai, keeping a delayed run on the correct business date.
+## 1. Write a scheduled task
+
+Create `workers/digest.ts` and export a `schedules.task`:
 
 ```ts
-import { queue, schedules } from "@flaretask/sdk"
+import { schedules } from "@flaretask/sdk"
 
-export const digest = schedules.task({
+export const weekdayDigest = schedules.task({
   id: "digest.weekday",
-  cron: { pattern: "0 9 * * 1-5", timezone: "Asia/Shanghai" },
-  queue: queue({ name: "digests", concurrencyLimit: 1 }),
-  async run({ timestamp, timezone, scheduledAt, scheduleId }, ctx) {
-    const day = new Intl.DateTimeFormat("en-CA", {
+  cron: {
+    pattern: "0 9 * * 1-5",
+    timezone: "America/New_York",
+  },
+  async run({ timestamp, timezone }, ctx) {
+    const localDate = new Intl.DateTimeFormat("en-CA", {
       timeZone: timezone,
       dateStyle: "short",
     }).format(timestamp)
-    ctx.logger.info("Preparing digest", { scheduleId, scheduledAt, day })
-    return { day }
+
+    ctx.logger.info("Running morning digest", { localDate, timezone })
+    // Fetch stats, send your Slack/email summary, etc.
+    return { sentForDate: localDate }
   },
 })
 ```
 
-`1-5` means Monday through Friday. Handle public holidays in your application. For UTC, you can use the shorthand `cron: "0 1 * * 1-5"`. A top-level `timezone` field also works. The time zone inside the Cron object takes precedence.
+- `0 9 * * 1-5` means **9:00 AM, Monday through Friday** (`1-5`).
+- Set `timezone` to any standard IANA time zone (such as `"Asia/Shanghai"`, `"America/New_York"`, `"Europe/London"`, or `"UTC"`). If you only need UTC, you can write the shorthand `cron: "0 9 * * 1-5"`.
 
-## Read the scheduled time
+## 2. Test it immediately on your computer (don’t wait until 9 AM!)
 
-| Input field | Meaning |
-| --- | --- |
-| `scheduledAt` | Scheduled instant as a UTC ISO string |
-| `timestamp` | `Date` created by the SDK from `scheduledAt` |
-| `timezone` | IANA time zone name, default `UTC` |
-| `scheduleId` | Optional schedule identifier. The CLI uses `sched_` followed by the task ID |
+During `npm run dev`, you don’t have to wait for the clock to hit 9:00 AM to test your code! You can trigger a scheduled task manually at any time:
 
-Calculate business dates from `timestamp` and `timezone`. The runner's current time, `Date.now()`, can differ because of queuing or retries.
-
-## Write a five-field Cron expression
-
-The fields from left to right are minute, hour, day of month, month, and day of week. The respective ranges are 0–59, 0–23, 1–31, 1–12, and 0–7. Both 0 and 7 represent Sunday. You can use asterisks, numbers, ranges, comma-separated lists, and steps. Use numeric months and weekdays.
-
-| Expression | Scheduled times |
-| --- | --- |
-| `*/5 * * * *` | Every five minutes |
-| `15 8,18 * * *` | Every day at 08:15 and 18:15 |
-| `0 9-17 * * 1-5` | Every hour from 09:00 through 17:00 on weekdays |
-| `0 0 1 * *` | Midnight on the first day of each month |
-
-When both day fields are restricted, both conditions must match. The scheduler searches up to 366 days ahead for a matching minute. For expressions that include February 29 the window extends to eight years to handle non-leap centuries. Avoid expressions with no match in that window. Local times can repeat or disappear across daylight saving transitions. Use UTC for schedules that require uniform intervals.
-
-## Deploy, inspect, and change a schedule
-
-Use the [full CLI from npm](./cli) for these steps. The starter's `npm run deploy` leaves the default release unchanged, so it does not activate new schedules.
-
-1. Run `flaretask build` and check the schedule, time zone, and task ID in the manifest.
-2. Run `flaretask deploy` and confirm that the release is now the default for the target environment. A default release change or rollback recalculates the next firing time and disables schedules missing from the new manifest.
-3. Inspect schedules in the console or request `GET /v1/schedules` with a project key. Search for existing runs by the `schedule` or `schedule:<scheduleId>` tag.
+- **From the local Dashboard**: Open the Dashboard URL printed by `npm run dev`, click **Trigger / New run**, enter task ID `digest.weekday` with input `{"scheduledAt":"2027-01-04T14:00:00Z","timezone":"America/New_York"}`, and click **Submit**.
+- **Or from `trigger.ts` while editing**:
 
 ```ts
-import { runs } from "@flaretask/sdk"
+import { tasks } from "@flaretask/sdk"
 
-for await (const run of runs.list({ tag: "schedule:sched_digest.weekday", limit: 10 })) {
-  console.log(run.id, run.status, run.createdAt.toISOString())
-}
+await tasks.trigger("digest.weekday", {
+  scheduledAt: new Date().toISOString(),
+  timezone: "America/New_York",
+})
 ```
 
-Each occurrence uses `cron:<scheduleId>:<epochSeconds>` as its idempotency key. After missing multiple intervals, the scheduler processes the recorded due time and calculates the next occurrence after the current time. Track processed time windows in your application if you need to backfill every missed interval. For a single future run, use [a delayed trigger](./queues).
+Every time you save `workers/digest.ts`, `npm run dev` re-runs it right away so you can check the output and logs.
+
+## 3. Deploy, verify and turn off schedules
+
+When you’re happy with your task, stop `npm run dev` and deploy:
+
+```sh
+npm run deploy
+```
+
+1. **Review the schedule prompt**: In the terminal confirmation summary, FlareTask explicitly lists every Cron schedule that will become active (or be removed). Type `y` to confirm.
+2. **Check the next run time**: Run `npm run dashboard` and open the **Schedules** tab to see `digest.weekday`, its Cron expression, and the exact next firing timestamp.
+3. **Update or stop a schedule**: Change the `cron` expression (or delete `workers/digest.ts`) and run `npm run deploy` again—FlareTask automatically updates active schedules and disables any schedule you removed from code!
+
+## 4. Common Cron patterns
+
+A 5-field Cron expression reads from left to right: **`minute` (0–59) · `hour` (0–23) · `day of month` (1–31) · `month` (1–12) · `day of week` (0–7, where 0 and 7 are Sunday)**.
+
+| Cron expression | When it runs |
+| --- | --- |
+| `*/5 * * * *` | Every 5 minutes |
+| `0 * * * *` | At the top of every hour |
+| `0 9 * * *` | Every day at 9:00 AM |
+| `0 9 * * 1-5` | Monday through Friday at 9:00 AM |
+| `15 8,18 * * *` | Every day at 8:15 AM and 6:15 PM |
+| `0 0 1 * *` | Midnight on the 1st day of every month |
+
+## 5. What your handler receives
+
+| Payload field | What it gives you |
+| --- | --- |
+| `timestamp` | A JavaScript `Date` object representing the exact scheduled firing time |
+| `scheduledAt` | That same scheduled time as a UTC ISO string |
+| `timezone` | Your configured IANA time zone string (defaults to `"UTC"`) |
+| `scheduleId` | Schedule identifier (`sched_<taskId>`) |
+
+> [!TIP] Prefer `timestamp` over `new Date()` for daily reports
+> If a container takes a few seconds to cold-start at `23:59:58`, `new Date()` might cross midnight, whereas `timestamp` always reflects the exact scheduled slot!
+
+> [!DETAILS] Under the hood: missed intervals, Daylight Saving Time & tags
+> - **Automatic deduplication**: FlareTask powers schedules with Cloudflare Durable Object Alarms and gives each slot a deterministic idempotency key (`cron:<scheduleId>:<epochSeconds>`), so one scheduled slot won't fire twice.
+> - **Finding scheduled runs**: Every Cron-triggered run is automatically tagged with `schedule` and `schedule:sched_<taskId>`, making it easy to filter in the Dashboard or via `runs.list({ tag: "schedule" })`.
+> - **Daylight Saving Time**: Local wall-clock times can skip or repeat an hour during DST shifts. For strict fixed-interval polling (like every 15 minutes), use `"UTC"`.

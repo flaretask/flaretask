@@ -14,10 +14,20 @@ import {
 import {
   AttemptControl,
   prepareAttemptBundles,
+  pruneBundleCache,
   serializeOutputRef,
   spawnIsolatedAttempt,
 } from "@flaretask/runtime-supervisor";
-import { discoverOrphanContainers, killLabeledContainer } from "./docker-runner.js";
+import {
+  discoverOrphanContainers,
+  killLabeledContainer,
+  spawnDockerIsolatedAttempt,
+} from "./docker-runner.js";
+
+function encodeTokenSubprotocol(token: string): string {
+  const b64 = Buffer.from(token, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return `flaretask-auth.${b64}`;
+}
 
 export interface AgentConfig {
   poolWsUrl: string;
@@ -28,8 +38,19 @@ export interface AgentConfig {
   totalSlots: number;
   capabilities: string[];
   cacheDir?: string;
-  /** Attempts use child processes. The docker option also reconciles orphan containers. */
+  maxCacheEntries?: number;
+  maxCacheBytes?: number;
+  /** `docker` executes attempts inside a hardened `--read-only --cap-drop=ALL` container when `dockerImageRef` is set, and reconciles orphan containers. */
   executionMode?: "process" | "docker";
+  /** Immutable `@sha256:`-pinned runtime image ref for `executionMode: "docker"`. */
+  dockerImageRef?: string;
+  /** Optional custom `docker` CLI binary path (useful for Podman or isolated tests). */
+  dockerCommand?: string;
+  /** Automatically reconnect on transient WebSocket disconnects without killing running child tasks. */
+  autoReconnect?: boolean;
+  reconnectInitialDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  logFlushIntervalMs?: number;
 }
 
 /**
@@ -40,15 +61,22 @@ export interface AgentConfig {
  * - Injects pool-scoped decrypted runtime secrets & mounts external `depsBundle/node_modules`.
  * - Executes each attempt in an isolated child process.
  * - Reconciles orphan Docker containers on startup/reconnect and sends batched heartbeats.
+ * - Survives transient WSS disconnects when `autoReconnect: true`, keeping in-flight tasks alive.
  */
 export class SelfHostedAgent {
-  private readonly sessionId = createPrefixedId("sess");
+  private sessionId = createPrefixedId("sess");
   private readonly activeAttempts = new Map<string, ActiveAttemptReport>();
   private readonly attempts = new Map<string, AttemptControl>();
+  private readonly activeBundleRefCounts = new Map<string, number>();
+  private readonly pendingFrames: RunnerToPoolMessage[] = [];
   private readonly cacheDir: string;
   private readonly controlPlaneHttpUrl: string;
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private stopped = false;
+  private revoked = false;
 
   constructor(private readonly config: AgentConfig) {
     this.cacheDir =
@@ -61,19 +89,33 @@ export class SelfHostedAgent {
 
   async start(): Promise<void> {
     if (this.ws) throw new Error("SelfHostedAgent already started");
+    this.stopped = false;
+    this.revoked = false;
     if (this.config.executionMode === "docker") {
-      const orphans = await discoverOrphanContainers();
+      const orphans = await discoverOrphanContainers(this.config.dockerCommand);
       for (const orphan of orphans) {
         this.activeAttempts.set(orphan.attemptId, orphan);
       }
     }
 
+    await this.openSocket(true);
+  }
+
+  private async openSocket(initialConnect: boolean): Promise<void> {
     const arch: TargetArch = os.arch() === "arm64" ? "linux/arm64" : "linux/amd64";
     const url = new URL(this.config.poolWsUrl);
     url.searchParams.set("runnerId", this.config.runnerId);
-    url.searchParams.set("token", this.config.runnerToken);
+    // Transmit runnerToken via RFC 6455 Sec-WebSocket-Protocol header instead of URL query string
+    // so credentials never leak into proxy / access logs!
+    url.searchParams.delete("token");
+    if (!initialConnect) {
+      this.sessionId = createPrefixedId("sess");
+    }
 
-    const ws = new WebSocket(url.toString());
+    const protocols = this.config.runnerToken
+      ? ["flaretask.v2", encodeTokenSubprotocol(this.config.runnerToken)]
+      : ["flaretask.v2"];
+    const ws = new WebSocket(url.toString(), protocols);
     this.ws = ws;
     ws.addEventListener("message", (event) => {
       if (this.ws !== ws) return;
@@ -86,8 +128,17 @@ export class SelfHostedAgent {
       const parsed = PoolToRunnerMessageSchema.safeParse(data);
       if (parsed.success) void this.handleMessage(parsed.data);
     });
-    ws.addEventListener("close", () => {
-      if (this.ws === ws) void this.stop();
+    ws.addEventListener("close", (event) => {
+      if (this.ws !== ws) return;
+      const code = (event as { code?: number } | undefined)?.code;
+      if (code === 4001 || code === 4003) {
+        this.revoked = true;
+      }
+      if (this.stopped || this.revoked || !this.config.autoReconnect) {
+        void this.stop();
+        return;
+      }
+      this.handleTransientDisconnect();
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -98,6 +149,7 @@ export class SelfHostedAgent {
             reject(new Error("SelfHostedAgent stopped before registration"));
             return;
           }
+          this.reconnectAttempts = 0;
           this.send({
             type: "register",
             runnerId: this.config.runnerId,
@@ -119,14 +171,65 @@ export class SelfHostedAgent {
     });
   }
 
+  private handleTransientDisconnect(): void {
+    this.ws = null;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    // Abort only pre-spawn bundle downloads; keep active running child tasks alive during reconnect!
+    for (const [attemptId, control] of this.attempts.entries()) {
+      if (!control.child) {
+        void control.cancel("ws_closed_before_spawn");
+        this.attempts.delete(attemptId);
+        this.activeAttempts.delete(attemptId);
+      }
+    }
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.revoked || !this.config.autoReconnect || this.reconnectTimer) return;
+    const initial = Math.max(100, this.config.reconnectInitialDelayMs ?? 500);
+    const maxDelay = Math.max(initial, this.config.reconnectMaxDelayMs ?? 15_000);
+    const exp = Math.min(maxDelay, initial * 2 ** Math.min(this.reconnectAttempts, 8));
+    const jitter = Math.floor(Math.random() * Math.min(500, Math.max(1, exp * 0.2)));
+    this.reconnectAttempts++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped || this.revoked) return;
+      void this.openSocket(false).catch(() => {
+        if (!this.stopped && !this.revoked) this.scheduleReconnect();
+      });
+    }, Math.min(maxDelay, exp + jitter));
+    this.reconnectTimer.unref?.();
+  }
+
   get connected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
+  get isRevoked(): boolean {
+    return this.revoked;
+  }
+
+  get isStopped(): boolean {
+    return this.stopped;
+  }
+
   async stop(): Promise<void> {
+    this.stopped = true;
     const ws = this.ws;
     this.ws = null;
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.pendingFrames.length = 0;
     const stopped = [...this.attempts.values()].map(control => control.cancel("agent_shutdown"));
     this.attempts.clear();
     this.activeAttempts.clear();
@@ -146,10 +249,14 @@ export class SelfHostedAgent {
           const local = this.activeAttempts.get(orphan.attemptId);
           if (this.config.executionMode !== "docker" || !local || local.runId !== orphan.runId ||
               local.leaseId !== orphan.leaseId || this.attempts.has(orphan.attemptId)) continue;
-          await killLabeledContainer(orphan.attemptId);
+          await killLabeledContainer(orphan.attemptId, this.config.dockerCommand);
           this.activeAttempts.delete(orphan.attemptId);
         }
         if (!this.ws) return;
+        while (this.pendingFrames.length > 0 && this.ws?.readyState === WebSocket.OPEN) {
+          const frame = this.pendingFrames.shift()!;
+          this.send(frame);
+        }
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = setInterval(() => {
           if (this.activeAttempts.size === 0) return;
@@ -178,7 +285,7 @@ export class SelfHostedAgent {
         if (control) {
           await control.cancel(msg.reason);
         } else if (this.config.executionMode === "docker") {
-          await killLabeledContainer(msg.attemptId);
+          await killLabeledContainer(msg.attemptId, this.config.dockerCommand);
           this.activeAttempts.delete(msg.attemptId);
         } else {
           return;
@@ -196,6 +303,7 @@ export class SelfHostedAgent {
       }
 
       case "kick": {
+        this.revoked = true;
         await this.stop();
         break;
       }
@@ -239,46 +347,101 @@ export class SelfHostedAgent {
     this.reportCapacity();
 
     const bufferedLogs: LogEntry[] = [];
+    let totalCapturedLogs = 0;
+    let logFlushTimer: ReturnType<typeof setInterval> | null = null;
+    let logFlushChain: Promise<void> = Promise.resolve();
+    const flushLogs = (finalFlush = false): Promise<void> => {
+      if (bufferedLogs.length === 0) return logFlushChain;
+      while (bufferedLogs.length > 0) {
+        const batch = bufferedLogs.splice(0, 500);
+        const reqSignal = finalFlush
+          ? AbortSignal.timeout(5_000)
+          : AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+        logFlushChain = logFlushChain.then(async () => {
+          await fetch(`${this.controlPlaneHttpUrl}/v1/logs/ingest`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${payload.attemptToken}`,
+            },
+            body: JSON.stringify({
+              runId: payload.runId,
+              attemptId: payload.attemptId,
+              entries: batch,
+            }),
+            signal: reqSignal,
+          }).catch(() => {});
+        });
+        if (!finalFlush) break;
+      }
+      return logFlushChain;
+    };
+
+    const retainedDirs: string[] = [];
     try {
       if (!payload.bundles) {
         throw new Error("Self-hosted execution requires signed R2 codeBundle");
       }
 
       const entry = await prepareAttemptBundles(payload.bundles, this.cacheDir, signal);
-      signal.throwIfAborted();
-      control.child = spawnIsolatedAttempt({
-        payload,
-        ...entry,
-        secrets: payload.secrets,
-        callbackBaseUrl: this.controlPlaneHttpUrl,
-        onLog: (stream, message) => {
-          if (bufferedLogs.length >= 500) return;
-          bufferedLogs.push({
-            ts: Date.now(),
-            stream,
-            level: stream === "stderr" ? "error" : "info",
-            message,
-          });
-        },
-      });
-      const res = await control.child.promise;
-      if (signal.aborted) return;
-
-      if (bufferedLogs.length > 0) {
-        await fetch(`${this.controlPlaneHttpUrl}/v1/logs/ingest`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${payload.attemptToken}`,
-          },
-          body: JSON.stringify({
-            runId: payload.runId,
-            attemptId: payload.attemptId,
-            entries: bufferedLogs,
-          }),
-          signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-        }).catch(() => {});
+      retainedDirs.push(path.resolve(entry.cwd));
+      if (entry.extraNodePath) retainedDirs.push(path.resolve(path.dirname(entry.extraNodePath)));
+      for (const dir of retainedDirs) {
+        this.activeBundleRefCounts.set(dir, (this.activeBundleRefCounts.get(dir) ?? 0) + 1);
       }
+      pruneBundleCache(this.cacheDir, new Set(this.activeBundleRefCounts.keys()), {
+        maxEntries: this.config.maxCacheEntries,
+        maxBytes: this.config.maxCacheBytes,
+      });
+
+      signal.throwIfAborted();
+      logFlushTimer = setInterval(() => {
+        if (bufferedLogs.length > 0 && !signal.aborted) void flushLogs(false);
+      }, this.config.logFlushIntervalMs ?? 2_500);
+      logFlushTimer.unref?.();
+
+      const onLog = (stream: "stdout" | "stderr", message: string) => {
+        if (totalCapturedLogs >= 5_000) return;
+        totalCapturedLogs++;
+        bufferedLogs.push({
+          ts: Date.now(),
+          stream,
+          level: stream === "stderr" ? "error" : "info",
+          message,
+        });
+        if (bufferedLogs.length >= 250 && !signal.aborted) {
+          void flushLogs(false);
+        }
+      };
+
+      control.child =
+        this.config.executionMode === "docker" && this.config.dockerImageRef
+          ? spawnDockerIsolatedAttempt({
+              runtimeImageRef: this.config.dockerImageRef,
+              bundleCacheHostDir: this.cacheDir,
+              hostEntryModulePath: entry.entryModulePath,
+              hostCwd: entry.cwd,
+              hostExtraNodePath: entry.extraNodePath,
+              payload,
+              secrets: payload.secrets,
+              callbackBaseUrl: this.controlPlaneHttpUrl,
+              dockerCommand: this.config.dockerCommand,
+              onLog,
+            })
+          : spawnIsolatedAttempt({
+              payload,
+              ...entry,
+              secrets: payload.secrets,
+              callbackBaseUrl: this.controlPlaneHttpUrl,
+              onLog,
+            });
+      const res = await control.child.promise;
+      if (logFlushTimer) {
+        clearInterval(logFlushTimer);
+        logFlushTimer = null;
+      }
+      await flushLogs(true);
+      if (signal.aborted) return;
 
       // Automatic child timeouts are completed failures. Only an external cancellation
       // suppresses completion, as the pool expects a cancelAck in that case.
@@ -287,7 +450,7 @@ export class SelfHostedAgent {
         ? await serializeOutputRef(res.output, this.controlPlaneHttpUrl, payload.attemptToken, signal)
         : undefined;
       if (signal.aborted) return;
-      this.send({
+      this.sendReliable({
         type: "complete",
         runId: payload.runId,
         attemptId: payload.attemptId,
@@ -299,8 +462,13 @@ export class SelfHostedAgent {
         error: res.ok ? undefined : res.error,
       });
     } catch (err) {
+      if (logFlushTimer) {
+        clearInterval(logFlushTimer);
+        logFlushTimer = null;
+      }
+      await flushLogs(true);
       if (signal.aborted) return;
-      this.send({
+      this.sendReliable({
         type: "complete",
         runId: payload.runId,
         attemptId: payload.attemptId,
@@ -314,6 +482,18 @@ export class SelfHostedAgent {
         },
       });
     } finally {
+      if (logFlushTimer) clearInterval(logFlushTimer);
+      for (const dir of retainedDirs) {
+        const next = (this.activeBundleRefCounts.get(dir) ?? 1) - 1;
+        if (next <= 0) this.activeBundleRefCounts.delete(dir);
+        else this.activeBundleRefCounts.set(dir, next);
+      }
+      if (retainedDirs.length > 0) {
+        pruneBundleCache(this.cacheDir, new Set(this.activeBundleRefCounts.keys()), {
+          maxEntries: this.config.maxCacheEntries,
+          maxBytes: this.config.maxCacheBytes,
+        });
+      }
       if (this.attempts.get(payload.attemptId) === control) {
         this.attempts.delete(payload.attemptId);
         this.activeAttempts.delete(payload.attemptId);
@@ -330,6 +510,14 @@ export class SelfHostedAgent {
       freeSlots: Math.max(0, this.config.totalSlots - this.activeAttempts.size),
       activeAttempts: [...this.activeAttempts.values()],
     });
+  }
+
+  private sendReliable(msg: RunnerToPoolMessage): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(msg));
+    } else if (this.config.autoReconnect && !this.stopped && !this.revoked && this.pendingFrames.length < 1000) {
+      this.pendingFrames.push(msg);
+    }
   }
 
   private send(msg: RunnerToPoolMessage): void {

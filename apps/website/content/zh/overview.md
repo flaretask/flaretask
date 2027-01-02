@@ -1,10 +1,20 @@
-# FlareTask 开发文档
+# 认识 FlareTask
 
-FlareTask 可以运行 TypeScript 任务、重试失败的工作，并在定时器到期、审批完成或子任务结束后恢复工作流。使用 Node.js 和 npm 就能[在本机运行入门项目](./quickstart)。之后可以[部署到 Cloudflare](./deployment)，或[接入自己的服务器](./runners)执行任务。
+当用户在你的网站点击**生成报表**、**AI 总结**或**批量发邮件**时，如果直接把这些耗时操作写在普通的网站接口里，页面就会一直转圈卡住，甚至因为 Serverless 接口的 10～60 秒超时限制而直接报错。
 
-## 从一份报告开始
+FlareTask 让你的网站在几毫秒内把耗时任务交出去，立即给用户返回响应。接下来由你自己的 Cloudflare 账号负责排队调度、在隔离容器中并行运行 TypeScript 代码、失败自动重试，并提供可视化控制台实时查看日志与结果——**全程不用买服务器，也不用自己配运维环境。**
 
-请准备 npm 和 Node.js 24（最低 22.19.0），在选择模板时使用默认的 `tour`。
+## 只需三步就能用起来
+
+| 步骤 | 你只需要做什么 | FlareTask 自动帮你完成什么 |
+| --- | --- | --- |
+| **1. 写一个任务函数** | 在 `workers/` 目录导出一个普通的 `async` TypeScript 函数 | 自动打包任务代码、依赖包与 Zod 参数校验 |
+| **2. 一键部署上线** | 运行 `npm run deploy`，在弹出的浏览器里授权 Cloudflare | 自动创建并连通 Workers、Containers、队列和存储资源 |
+| **3. 从你的网站调用** | 在 Next.js、Hono、Express 等后端里调用一行 `tasks.trigger(...)` | 后台并行执行、网络抖动自动重试、实时把日志和结果送到控制台 |
+
+## 先在电脑上花 1 分钟跑通它
+
+第一次体验不需要注册 Cloudflare 账号，不花一分钱，也不用装 Docker。装好 [Node.js 24](https://nodejs.org/zh-cn/download) 后，打开终端逐行执行（遇到安装确认或模板选择，直接按回车即可）：
 
 ```sh
 npm create flaretask@latest my-jobs
@@ -12,41 +22,20 @@ cd my-jobs
 npm run dev
 ```
 
-打开终端给出的控制台链接，按[快速开始](./quickstart)修改 `report.summary` 的输入并查看新的结果。也可以[在浏览器中运行真实任务](https://flaretask.dev/zh#playground)。在线体验使用共享环境，请仅输入示例数据。
+在终端看到 **2.50** 就成功了！你刚刚在本地完整运行了一个后台任务（`report.summary`），算出了 `2` 和 `3` 的平均值。点开终端里打印的 **Dashboard** 链接就能看到输入、输出和运行轨迹；看完后回到终端按 **Ctrl+C** 停止。
 
-## 在已有应用中触发任务
+> [!TIP]
+> 暂时不想在电脑上装环境？也可以先去首页的[在线交互演示](/zh#playground)直接在浏览器里点一下运行真实任务。
 
-在服务端项目中安装 [SDK](https://www.npmjs.com/package/@flaretask/sdk)。
+## 两种项目结构，按习惯任选
 
-```sh
-npm install @flaretask/sdk
-```
+准备把 FlareTask 接入你自己的网站时，有两种目录组织方式，随时都能切换：
 
-[发布任务](./deployment)后，用控制面地址和项目密钥[配置 SDK](./trigger)。如果由入门项目发布，请将 `TASK_PLATFORM_RELEASE_ID` 设为 `.flaretask/release.json` 中的远端版本编号。
+| 组织方式 | 适合谁 | 怎么配合 |
+| --- | --- | --- |
+| **独立的 `my-jobs` 文件夹** *（最适合新手起步）* | 已有现成网站（任何框架），想快速加上后台任务 | 任务留在 `my-jobs` 里开发和部署；你的网站只需安装轻量的 `@flaretask/sdk` 发请求即可（见[从网站调用](./connect)） |
+| **直接放进现有项目仓库** *（前后端共享类型）* | Next.js 全栈项目或 TypeScript 单体仓库 | 直接在 Next.js 项目根目录建 `workers/` 文件夹并安装 `@flaretask/cli`，一份代码仓库搞定前后端类型提示（见[接入 Next.js](./nextjs)） |
 
-```ts
-import { tasks } from "@flaretask/sdk"
+## 接下来看哪里
 
-const run = await tasks.trigger("report.summary", { rows: [2, 3] })
-console.log(run.runId, run.releaseId)
-```
-
-FlareTask 接收请求后，调用就会返回。打开[控制台](./dashboard)查看运行记录，或在应用里[读取状态和结果](./runs)。对这两行数据，任务执行成功后会返回数量 2 和平均值 `"2.50"`。
-
-## 按目标选择文档
-
-| 目标 | 推荐阅读 |
-| --- | --- |
-| 了解一次运行如何交给执行器，以及出错后会怎样 | [核心概念](./concepts)和[重试与生命周期钩子](./runtime) |
-| 将耗时操作移出 Next.js 请求 | [Next.js Server Actions](./nextjs)和[任务触发选项](./trigger) |
-| 迁移现有任务并在切换前核对行为 | [从 Trigger.dev 迁移](./trigger-dev) |
-| 控制执行时间和并发数量 | [队列与幂等](./queues)和[定时计划](./schedules) |
-| 等待人工审批、定时器、Webhook 或子任务 | [可暂停和恢复的工作流与步骤](./workflows) |
-| 接入使用其他语言编写的服务 | [HTTP API](./http)和[运行接口](./http-runs) |
-| 定位失败任务或核对发布结果 | [控制台](./dashboard)和[排障指南](./troubleshooting) |
-
-## 发布与运维
-
-通过[命令行参考](./cli)和[项目配置](./config)了解任务扫描与构建产物。在更改共享环境的默认版本前，先阅读[发布与回滚](./deployment)。
-
-要访问内网资源，可以接入[自托管执行器](./runners)，并将[运行时密钥](./secrets)限定在对应的执行池。自行开发执行器时，从[执行器协议](./protocol)开始。
+可以顺着下方的入门卡片一步步走完首次上线，也可以直接阅读专门的[《部署全流程与避坑指南》](./deploy-guide)、[调用外部 API 与配置密钥](./secrets)、[每天定时运行任务（Cron）](./schedules)，或者查看[从 Trigger.dev 迁移现有任务](./trigger-dev)。

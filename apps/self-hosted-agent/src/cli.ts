@@ -39,18 +39,24 @@ async function main() {
     return;
   }
   if (process.argv[2] && process.argv[2] !== "start") throw new Error("Use flaretask-agent start or status.");
+  if (mode === "docker") {
+    console.log("Note: TASK_RUNNER_MODE=docker reconciles labeled orphan containers; tasks execute as local child processes.");
+  }
   const agent = new SelfHostedAgent({
     poolWsUrl: pool.href, controlPlaneHttpUrl: url.origin, runnerId,
     runnerToken: required("TASK_RUNNER_TOKEN"), totalSlots: slots,
-    capabilities: (process.env.TASK_RUNNER_CAPS ?? "").split(",").filter(Boolean), executionMode: mode,
+    capabilities: (process.env.TASK_RUNNER_CAPS ?? "").split(",").filter(Boolean),
+    executionMode: mode, autoReconnect: true,
   });
   await agent.start();
   console.log("Connected runner " + runnerId + " with " + slots + " slots. Run trusted code only.");
   const monitor = setInterval(() => {
-    if (!agent.connected) {
+    if (agent.isRevoked || agent.isStopped) {
       clearInterval(monitor);
-      console.error("Runner disconnected. Restart to reconnect.");
-      process.exitCode = 1;
+      if (agent.isRevoked) {
+        console.error("Runner credential revoked or rejected by control plane.");
+        process.exitCode = 1;
+      }
     }
   }, 1000);
   function stop() { clearInterval(monitor); void agent.stop(); }

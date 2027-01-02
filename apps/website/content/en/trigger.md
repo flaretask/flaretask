@@ -1,118 +1,102 @@
-# Trigger a task
+# Trigger tasks
 
-Call `trigger` on the server and return as soon as you receive a run ID. Store the ID alongside your business record so you can [retrieve the result](./runs) later.
+Trigger a task from your server whenever you want Cloudflare to handle work in the background. `tasks.trigger(...)` returns a `runId` as soon as the job is accepted—usually in a few milliseconds—so your web request finishes right away.
 
-## Use the SDK in an existing app
+## 1. Install and configure the SDK
 
-The [starter](./quickstart) already includes the SDK. In an existing Node.js app, install [@flaretask/sdk](https://www.npmjs.com/package/@flaretask/sdk) as a runtime dependency in the server directory.
+In any Node.js 20+ or TypeScript backend (Next.js, Hono, Express, Remix, Astro, Cloudflare Workers), install `@flaretask/sdk`:
 
 ```sh
 npm install @flaretask/sdk
 ```
 
-The SDK installs its own protocol dependency. If you only submit jobs, the SDK is enough. To build and publish task definitions from the same project, add the [full CLI](./cli) as a development dependency. The example below imports the task type from `workers/report.ts`. If tasks live elsewhere, share their types and adjust the import path.
+Set the two environment variables from your deployment (`npm run env` inside your task project prints both):
 
-## Submit from the server
+```dotenv
+TASK_PLATFORM_API_URL=https://api.example.com
+TASK_PLATFORM_API_KEY=your_project_key
+```
 
-Set `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` on the server. Use the root URL of your control plane. The SDK appends the `/v1` routes. This example submits the [report.summary task](./tasks).
+The default `tasks` and `runs` imports read those two variables automatically—no boilerplate client setup required!
+
+## 2. Trigger a task from server code
+
+### Trigger by string ID *(works even when tasks live in another repo)*
 
 ```ts
 import { tasks } from "@flaretask/sdk"
-import type { summary } from "./workers/report"
 
-export async function requestReport(reportId: string, rows: number[]) {
-  const handle = await tasks.trigger<typeof summary>(
-    "report.summary",
-    { rows },
+export async function queueWelcomeEmail(userId: string, email: string, name: string) {
+  const handle = await tasks.trigger(
+    "email.welcome",
+    { to: email, name },
     {
-      idempotencyKey: "report.summary:" + reportId,
-      idempotencyKeyTTL: "24h",
-      tags: ["report"],
+      idempotencyKey: `welcome:${userId}`,
+      tags: ["onboarding", `user:${userId}`],
     },
   )
-  return { runId: handle.id, reused: handle.deduplicated }
+
+  return { runId: handle.runId, reusedExisting: handle.deduplicated }
 }
 ```
 
-Return run information only to people who can access the report. Keep the project API key on the server. Server code that already imports the task implementation can also call `summary.trigger({ rows })`.
+### Trigger with shared TypeScript types *(same repo)*
 
-Deploying with the [starter](./quickstart) leaves the existing default release unchanged. When calling that release from another service, set `TASK_PLATFORM_RELEASE_ID` to the `releaseId` in `.flaretask/release.json`.
+If your server code lives in the same repository as `workers/`:
+- Use a type-only import (`import type { sendWelcomeEmail } from "./workers/email"`) with `tasks.trigger<typeof sendWelcomeEmail>("email.welcome", input)` so your server bundle stays tiny.
+- Or, if you already imported the task object itself (for example inside another background task), call `await sendWelcomeEmail.trigger(input)` directly—which also evaluates `concurrency.key(input)` for you automatically!
 
-## Configure the default client
+## 3. Common trigger options
 
-The SDK reads environment variables automatically. In other environments, call `configure` at startup. Explicit values take precedence and successive calls merge their settings. `resetConfiguration()` clears explicit values and leaves environment variables in effect.
+All third-argument options are optional:
 
 ```ts
-import { configure } from "@flaretask/sdk"
-
-export function initialize(apiUrl: string, apiKey: string) {
-  configure({ apiUrl, apiKey, defaultReleaseMode: "strict-with-grace" })
-}
+await tasks.trigger("report.summary", { rows: [10, 20] }, {
+  delay: "15m",                         // Wait 15 minutes before starting
+  idempotencyKey: "report:order-42",    // Prevent duplicate submissions
+  idempotencyKeyTTL: "24h",             // Remember this key for 24 hours
+  tags: ["monthly", "customer:acme"],   // Filter easily in the Dashboard
+})
 ```
 
-For multiple projects in the same process, create a client for each URL and key pair. This keeps concurrent requests from overwriting global configuration.
-
-```ts
-import { createTasksClient } from "@flaretask/sdk"
-
-export function submit(apiUrl: string, apiKey: string, rows: number[]) {
-  const client = createTasksClient({ apiUrl, apiKey })
-  return client.trigger<{ rows: number[] }>("report.summary", { rows })
-}
-```
-
-| Option | Purpose | Global environment variable or default |
-| --- | --- | --- |
-| `apiUrl` | Control plane root URL | `TASK_PLATFORM_API_URL` |
-| `apiKey` | Server key for the project and environment | `TASK_PLATFORM_API_KEY` |
-| `preferredReleaseId` | Select a release by ID | `TASK_PLATFORM_RELEASE_ID` |
-| `taskContentHash` | Task content hash, 64 lowercase hexadecimal characters | `TASK_PLATFORM_CONTENT_HASH` |
-| `defaultReleaseMode` | Default release selection policy | `strict-with-grace` |
-| `fetchImpl` | Custom fetch implementation for testing or instrumentation | `globalThis.fetch` |
-
-`createTasksClient` requires explicit `apiUrl` and `apiKey` values. Inside a parent task, use `tasks.trigger` or the task handle's `.trigger` so the executor can supply the current attempt credentials and parent run ID. A [workflow](./workflows) uses the same server trigger API. Inside it use `await ctx.run(child, input)` to wait for a child and release the parent's slot.
-
-## Trigger options
-
-All fields are optional. `tasks.trigger(id, input, options)` and `client.trigger(id, input, options)` accept the same third argument. Task handles use `.trigger(input, options)`.
-
-| Field | Type and constraints |
+| Option | When to use it & format |
 | --- | --- |
-| `idempotencyKey` | 1–256 characters. Omit to generate a new key for each request |
-| `idempotencyKeyTTL` | Duration string or seconds, rounded up to whole seconds. Default 7 days |
-| `idempotencyKeyTtlSec` | Integer from 1 to 31536000 seconds. Takes precedence over `idempotencyKeyTTL` |
-| `delay` | Nonnegative seconds, a duration string, an ISO timestamp, or a `Date` |
-| `runAt` | Absolute time as a `Date` or an ISO timestamp ending in `Z` |
-| `delaySec` | Legacy field, integer from 0 to 31536000 seconds |
-| `concurrencyKey` | 1–256 characters. Used with the task's per-key limit |
-| `queue` | A queue name or an object with `name`. Only the name is sent, 1–128 characters |
-| `tags` | Up to 16 tags, each 1–64 characters |
-| `parentRunId` | Link an existing run. Inside a task the current attempt determines the parent |
-| `releaseMode` | `strict-with-grace`, `strict`, or `latest` |
-| `releaseWaitTimeoutSec` | Time to wait for release readiness, 5–600 seconds, default 120 |
-| `poolOverride` | Pool for this run, such as `cloudflare` or an authorized self-hosted pool |
-| `issuePublicReadToken` | Pass `{}` for a read-only token scoped to this run. `ttlSec` accepts 30–86400 seconds and defaults to 900 |
+| `delay` | Start after a delay: `"30s"`, `"15m"`, `"24h"`, `"7d"`, seconds, or a future `Date` |
+| `runAt` | Start at an exact timestamp (`Date` or UTC ISO string ending in `Z`). Pick either `delay` or `runAt` |
+| `idempotencyKey` | `1–256` chars. Repeating a trigger with the same key and identical input returns the existing `runId` (`deduplicated: true`) instead of starting a duplicate job |
+| `idempotencyKeyTTL` | How long to remember `idempotencyKey` (default `"7d"`, up to `"365d"`) |
+| `tags` | Up to `16` string labels (`1–64` chars each) for searching in the Dashboard or `runs.list` |
+| `concurrencyKey` | Isolate per-customer concurrency limits (e.g. `"workspace:42"`). See [Concurrency & delays](./queues) |
+| `queue` | Override the task’s default queue by name |
+| `poolOverride` | Route this specific run to `"cloudflare"` or a [self-hosted pool](./runners) |
+| `issuePublicReadToken` | Pass `{}` (or `{ ttlSec: 900 }`) to get back `handle.publicAccessToken`—a read-only token scoped strictly to this single run |
 
-Choose one time field per request. `triggerAndWait` also accepts `pollTimeoutSec`, `maxWaitMs`, and `signal`. See [waiting for a result](./runs).
+## 4. Handle submission errors
 
-## Select a release
+`tasks.trigger` resolves as soon as FlareTask records the run. If the HTTP request itself is rejected (for example, a missing API key or typo in the task ID), the SDK throws `TaskApiError` with `.status`, `.code` and `.body`:
 
-`latest` uses the current environment default. Other modes first check `preferredReleaseId`. An explicit ID that does not exist returns 404. With no ID, the control plane looks up `taskContentHash` and falls back to the environment default if no hash matches. Use an explicit ID when you must pin a particular version.
-
-If the selected release is still building or verifying, `strict` returns 409 immediately. `strict-with-grace` accepts the request with status `waiting_release`. The run fails if the wait expires. Once created, a run keeps its release across retries.
-
-## Read the response and handle errors
-
-On a `TriggerHandle`, `id` and `runId` are identical. `releaseId` identifies the selected release, and `status` is a snapshot at submission. `deduplicated: true` means the request matched an existing run. When requested, `publicAccessToken` grants read access to that run's details, logs, and artifacts. Treat it as a short-lived credential.
-
-The SDK throws `TaskApiError` for a non-2xx response. Read `status`, `body` and the optional `code` from the error. The message also contains the response body, so redact it before logging. Use `runs.wait` or `runs.retrieve` to check for execution failures after submission.
-
-| HTTP status | What to check |
+| HTTP status | Common cause |
 | --- | --- |
-| 400 | Check field types, delay format, and length limits |
-| 401 / 403 | Check credentials, target environment, and pool permissions |
-| 404 | Check for `RELEASE_NOT_FOUND` or `TASK_NOT_IN_RELEASE` and inspect the release manifest |
-| 409 | `IDEMPOTENCY_CONFLICT` means the key matches a different task or input. `RELEASE_NOT_READY` means the release is still pending |
-| 410 / 422 | The selected release was retired or failed to build. Select an available version |
+| `400` | Invalid option format (such as malformed `delay` or tag over 64 characters) |
+| `401` / `403` | `TASK_PLATFORM_API_KEY` is missing, invalid or unauthorized for the target pool |
+| `404` | `TASK_NOT_IN_RELEASE` (did you run `npm run deploy` after adding the task?) or unknown `preferredReleaseId` |
+| `409` | `IDEMPOTENCY_CONFLICT`—you reused an `idempotencyKey` with different input JSON or a different task ID |
 
-A request can be accepted before the connection drops. Retry with the same [idempotency key and input](./queues) to avoid creating a second run.
+*(Note: Errors thrown **inside** your task’s `run()` function happen asynchronously after `trigger` returns—inspect those with [`runs.retrieve` or `runs.wait`](./runs) or in the [Dashboard](./dashboard).)*
+
+> [!DETAILS] Advanced: custom clients (`createTasksClient`), Cloudflare Workers & release pinning
+> If your server runs in an environment without `process.env` (like a Cloudflare Worker using `env` bindings) or connects to multiple FlareTask projects from one process, create an isolated client with `createTasksClient`:
+>
+> ```ts
+> import { createTasksClient } from "@flaretask/sdk"
+>
+> export function triggerForTenant(env: { API_URL: string; API_KEY: string }) {
+>   const client = createTasksClient({
+>     apiUrl: env.API_URL,
+>     apiKey: env.API_KEY,
+>   })
+>   return client.trigger("report.summary", { rows: [2, 3] })
+> }
+> ```
+>
+> You can also call `configure({ apiUrl, apiKey })` once at process startup. By default, new runs execute against your environment’s active default release; to pin a client to a specific release during blue/green rollouts, pass `preferredReleaseId` (or `TASK_PLATFORM_RELEASE_ID`)—see [Releases, CI & rollbacks](./deployment).

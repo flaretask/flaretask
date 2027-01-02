@@ -1,14 +1,23 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
-export const root = fileURLToPath(new URL("../", import.meta.url));
-const control = join(root, "apps", "control-plane");
-const runtime = join(root, "apps", "runtime-supervisor");
-const cli = join(root, "node_modules", "wrangler", "bin", "wrangler.js");
+// Scripts run both from the source checkout and from the installed CLI's dist/cloud.
+const here = dirname(fileURLToPath(import.meta.url));
+const packaged = basename(here) === "cloud";
+export const root = packaged ? process.cwd() : dirname(here);
+const control = packaged ? here : join(root, "apps", "control-plane");
+const runtime = packaged ? here : join(root, "apps", "runtime-supervisor");
+const workerEntry = packaged ? join(here, "worker.mjs") : join(control, "src/index.ts");
+const deployer = new URL(packaged ? "../deployer.js" : "../packages/cli/dist/deployer.js", import.meta.url);
+const resolveDependency = createRequire(import.meta.url).resolve;
+export const cli = join(dirname(resolveDependency("wrangler/package.json")), "bin", "wrangler.js");
+export const managedImage = "cloudflare/debian-trixie";
 const object = "platform/supervisor/runtime-supervisor.mjs";
 export const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
@@ -18,26 +27,39 @@ export function check(ok, message) {
   if (!ok) throw new CloudError(message);
 }
 
+// Compile once when packaging the CLI. Ship only these bundles and production bindings.
+export async function compileCloud() {
+  const { build } = await import("esbuild");
+  const bundle = { absWorkingDir: root, bundle: true, write: false, format: "esm", logLevel: "silent", legalComments: "inline" };
+  const worker = await build({
+    ...bundle, entryPoints: [workerEntry], metafile: true,
+    platform: "neutral", mainFields: ["module", "main"], conditions: ["workerd", "worker", "browser"],
+    target: "es2022", external: ["cloudflare:*", "node:*"],
+  });
+  const exports = Object.values(worker.metafile.outputs).flatMap(output => output.exports);
+  const { compatibility_date, compatibility_flags, durable_objects, migrations } = readTemplate();
+  const classes = migrations.flatMap(migration => migration.new_sqlite_classes ?? []);
+  check(exports.includes("default") && durable_objects.bindings.every(binding =>
+    exports.includes(binding.class_name) && classes.includes(binding.class_name)),
+  "Check Worker exports and Durable Object migrations in the control-plane template.");
+  const supervisor = await build({
+    ...bundle, entryPoints: [join(runtime, "src/index.ts")], platform: "node", target: "node22",
+    banner: { js: 'import { createRequire as _require } from "node:module"; const require = _require(import.meta.url);' },
+  });
+  return { worker: worker.outputFiles[0].contents, supervisor: supervisor.outputFiles[0].contents,
+    template: { compatibility_date, compatibility_flags, durable_objects, migrations } };
+}
+
 export async function buildSupervisor(state) {
   const [major, minor] = process.versions.node.split(".").map(Number);
   check(major > 22 || major === 22 && minor >= 19, "Use Node.js 22.19 or newer.");
-  check(existsSync(cli) && ["protocol/dist/index.js", "sdk/dist/index.js", "cli/dist/deployer.js"]
-    .every(file => existsSync(join(root, "packages", file))),
-    "Install the workspace with npm ci and run npm run build first.");
+  check(existsSync(cli) && existsSync(deployer) && existsSync(workerEntry), packaged
+    ? "Missing deployment files. Run npm install in your project and try again."
+    : "Install the workspace with npm ci and run npm run build first.");
   check(existsSync(join(runtime, "Dockerfile.managed-node22")) &&
     readdirSync(join(control, "migrations")).some(name => name.endsWith(".sql")), "Missing managed Dockerfile or D1 migrations.");
   try {
-    const { build } = await import("esbuild");
-    const worker = await build({
-      entryPoints: [join(control, "src/index.ts")], bundle: true, write: false, metafile: true,
-      format: "esm", platform: "browser", target: "es2022", external: ["cloudflare:*", "node:*"], logLevel: "silent",
-    });
-    const exports = Object.values(worker.metafile.outputs).flatMap(output => output.exports);
-    const template = readTemplate();
-    const classes = template.migrations.flatMap(migration => migration.new_sqlite_classes ?? []);
-    check(exports.includes("default") && template.durable_objects.bindings.every(binding =>
-      exports.includes(binding.class_name) && classes.includes(binding.class_name)),
-    "Check Worker exports and Durable Object migrations in the control-plane template.");
+    const supervisor = packaged ? readFileSync(join(here, "supervisor.mjs")) : (await compileCloud()).supervisor;
     if (state) {
       // Validate the generated Wrangler deployment with inert identifiers. A
       // synthetic digest avoids starting Docker or resolving a live registry.
@@ -45,24 +67,22 @@ export async function buildSupervisor(state) {
       const config = workerConfig({
         names: state.names, cap: state.cap, account, subdomain: "preview",
         ids: { db: "00000000-0000-0000-0000-000000000000" },
-        image: "registry.cloudflare.com/" + account + "/offline@sha256:" + "0".repeat(64),
+        image: state.image === managedImage ? managedImage :
+          "registry.cloudflare.com/" + account + "/offline@sha256:" + "0".repeat(64),
       });
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^CLOUDFLARE_/i.test(key)));
       wrangler(["deploy", "--dry-run"], { env, config });
     }
-    const result = await build({
-      entryPoints: [join(runtime, "src/index.ts")], bundle: true, write: false,
-      format: "esm", platform: "node", target: "node22", logLevel: "silent",
-      banner: { js: 'import { createRequire as _require } from "node:module"; const require = _require(import.meta.url);' },
-    });
-    return result.outputFiles[0].contents;
+    return supervisor;
   } catch (error) {
     if (error instanceof CloudError) throw error;
-    throw new CloudError("Could not bundle Worker or Supervisor. Rebuild the workspace and check the installed dependencies.");
+    throw new CloudError(packaged ? "Could not load the deployment tools. Run npm install in your project and try again."
+      : "Could not bundle Worker or Supervisor. Rebuild the workspace and check the installed dependencies.");
   }
 }
 
 function readTemplate() {
+  if (packaged) return JSON.parse(readFileSync(join(here, "template.json"), "utf8"));
   return JSON.parse(readFileSync(join(control, "wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""));
 }
 
@@ -71,12 +91,14 @@ export function workerConfig(state) {
   // Copy only the required runtime declarations. No test configuration or account routes are imported.
   const source = readTemplate();
   return {
-    name: names.worker, account_id: account, main: join(control, "src/index.ts"),
+    name: names.worker, account_id: account, main: workerEntry,
     compatibility_date: source.compatibility_date, compatibility_flags: source.compatibility_flags,
     workers_dev: true, preview_urls: false, send_metrics: false,
     vars: {
       ENVIRONMENT: "production", CONTROL_PLANE_CALLBACK_URL: `https://${names.worker}.${subdomain}.workers.dev`,
       MANAGED_CONTAINER_ROUTE: "durable_object", MANAGED_MAX_INSTANCES: String(cap),
+      ...(image === managedImage ? { MANAGED_BASE_IMAGE: image } : {}),
+      ...(state.supervisor ? { SUPERVISOR_EXPECTED_SHA256: state.supervisor } : {}),
       DEFAULT_SLEEP_AFTER_SEC: "60", MAX_ALARM_BATCH_SIZE: "150", HOT_RETENTION_DAYS: "7",
     },
     d1_databases: [{
@@ -91,7 +113,9 @@ export function workerConfig(state) {
     durable_objects: source.durable_objects, migrations: source.migrations,
     containers: [{
       name: names.app, class_name: "ManagedInstanceDO", scheduling_policy: "durable_object",
-      images: { node22_slim: image ? { image } : { dockerfile: "./image/Dockerfile" } },
+      ...(image === managedImage ? {} : {
+        images: { node22_slim: image ? { image } : { dockerfile: "./image/Dockerfile" } },
+      }),
     }],
   };
 }
@@ -105,6 +129,11 @@ function wrangler(args, { env, config, signingFile }) {
     cpSync(join(control, "migrations"), join(dir, "migrations"), { recursive: true });
     writeFileSync(join(dir, "image/Dockerfile"), readFileSync(join(runtime, "Dockerfile.managed-node22")));
     const file = join(dir, "wrangler.json");
+    // Keep the installed bundle independent of project .env, tsconfig and Wrangler files.
+    if (packaged && config.main === workerEntry) {
+      cpSync(workerEntry, join(dir, "worker.mjs"));
+      config = { ...config, main: "./worker.mjs" };
+    }
     writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
     const inherit = ["PATH", "Path", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot",
       "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"];
@@ -119,7 +148,9 @@ function wrangler(args, { env, config, signingFile }) {
         CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false", CLOUDFLARE_INCLUDE_PROCESS_ENV: "false",
       },
     });
-    check(result.status === 0, `Wrangler ${args[0]} failed. Check token permissions, Docker, bindings and Cloudflare limits. Run doctor --remote before retrying.`);
+    check(result.status === 0, args.includes("--dry-run")
+      ? "The local Cloudflare deployment check failed. Check your Node.js version and run npm install before retrying."
+      : `Wrangler ${args[0]} failed. Check Cloudflare permissions and account limits before retrying.`);
     return result.stdout;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -137,20 +168,24 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
     worker: () => "/workers/workers/" + names.worker,
     app: () => "/containers/applications/" + ids.app,
   };
-  async function http(url, options, label, missing = false) {
+  async function http(url, options, label, missing = false, hint = "Check the account, resource and token permissions.") {
     const res = await fetchImpl(url, { ...options, redirect: "error", signal: AbortSignal.timeout(45_000) })
       .catch(() => { throw new CloudError(label + " failed or timed out. Verify connectivity and remote state."); });
     if (missing && res.status === 404) return null;
-    check(res.ok, `${label} failed (HTTP ${res.status}). Check the account, resource and token permissions.`);
+    check(res.ok, `${label} failed (HTTP ${res.status}). ${hint}`);
     return res;
   }
   async function request(path, method = "GET", data, missing = false, binary = false) {
     const label = `Cloudflare ${method} ${path.split("?")[0]}`;
+    const hint = path === "/workers/subdomain" ? "Check your workers.dev address and permissions in Cloudflare → Workers & Pages."
+      : path === "/containers/me" ? "Check that your Cloudflare account has Workers Paid and permission to use Containers."
+      : path.startsWith("/r2/buckets") ? "Check that R2 storage is enabled and that you have permission to access it."
+      : undefined;
     const res = await http(accountUrl + path, {
       method, headers: { authorization: "Bearer " + env.CLOUDFLARE_API_TOKEN,
         "content-type": binary ? "application/javascript" : "application/json" },
       body: binary ? data : JSON.stringify(data),
-    }, label, missing);
+    }, label, missing, hint);
     if (!res) return null;
     if (binary) return new Uint8Array(await res.arrayBuffer());
     if (res.status === 204) return true;
@@ -181,20 +216,39 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
   const config = () => workerConfig(state);
   const registry = args => invoke(["containers", "images", ...args], { env, config: { account_id: account } });
   const supervisor = () => paths.bucket() + "/objects/" + object;
+  const projectPrefix = `tenants/${names.tenant}/projects/${names.project}/`;
+  const isProjectObject = key => {
+    if (typeof key !== "string" || !key.startsWith(projectPrefix)) return false;
+    const rel = key.slice(projectPrefix.length);
+    return /^bundles\/(?:code|deps-linux-amd64|deps-linux-arm64)\/[0-9a-f]{64}\.tar\.gz$/.test(rel) ||
+      /^logs\/run_s\d+_[a-z0-9]{12,32}\/[a-zA-Z0-9_-]{1,64}\/[0-9]{10,16}-[0-9a-f]{8}\.ndjson$/.test(rel) ||
+      /^inputs\/[0-9a-f]{64}\.json$/.test(rel) ||
+      /^runs\/run_s\d+_[a-z0-9]{12,32}\/attempts\/[a-zA-Z0-9_-]{1,64}\/(?!\.+$)[a-zA-Z0-9._-]{1,256}$/.test(rel);
+  };
   async function query(sql, params = []) {
     const result = await request(paths.db() + "/query", "POST", { sql, params });
     check(result?.[0]?.success === true, "D1 initialization or schema check failed.");
     return result[0].results;
   }
-  async function registerKey(id, keyHash) {
+  async function registerKey(id, keyHash, target = {}) {
+    const targetTenant = target.tenantId ?? names.tenant;
+    const targetProject = target.projectId ?? names.project;
+    const targetEnv = target.environment ?? "production";
+    const scopes = [
+      "releases:read", "releases:write",
+      "runs:read", "runs:write", "runs:input:read",
+      "secrets:read", "secrets:write",
+      "runners:revoke",
+    ];
     await query("INSERT OR IGNORE INTO api_keys(key_id,tenant_id,project_id,environment,key_hash,scopes_json,status,created_at_ms) VALUES (?,?,?,?,?,?,'active',?)",
-      [id, names.tenant, names.project, "production", keyHash,
-        JSON.stringify(["releases:read", "releases:write", "runs:read", "runs:write"]), Date.now()]);
+      [id, targetTenant, targetProject, targetEnv, keyHash,
+        JSON.stringify(scopes), Date.now()]);
     const rows = await query(`SELECT k.key_id FROM api_keys k
       JOIN projects p ON k.project_id=p.project_id AND k.tenant_id=p.tenant_id
       JOIN environments e ON k.project_id=e.project_id AND e.environment=k.environment
       WHERE k.key_id=? AND k.key_hash=? AND k.tenant_id=? AND k.project_id=?
-        AND k.environment='production' AND k.status='active'`, [id, keyHash, names.tenant, names.project]);
+        AND k.environment=? AND k.status='active'`,
+      [id, keyHash, targetTenant, targetProject, targetEnv]);
     check(rows.length === 1, "D1 key conflicts with an existing or revoked credential. No records replaced.");
   }
   return {
@@ -208,9 +262,9 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
       check(rows?.[0]?.status === "revoked", "Could not verify revocation of this project key.");
     },
     async preflight() {
-      const { subdomain } = await request("/workers/subdomain");
+      const { subdomain } = await request("/workers/subdomain", "GET", undefined, true) ?? {};
       check(/^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/.test(subdomain ?? ""),
-        "Enable a workers.dev subdomain in this account first.");
+        "Open Workers & Pages in the Cloudflare dashboard and set a workers.dev address for this account. Then retry.");
       await request("/containers/me");
       return subdomain;
     },
@@ -237,6 +291,46 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
       await request(paths.queue() + "/consumers/" + id, "DELETE");
     },
     remove: kind => request(paths[kind](), "DELETE"),
+    async inspectProjectFiles() {
+      const files = new Map();
+      const seenCursors = new Set();
+      let cursor = "";
+      for (let page = 0; ; page++) {
+        check(page < 100, "Could not verify a complete list of deployment files. Inspect the R2 bucket before removing this project.");
+        const qs = cursor ? `?limit=1000&cursor=${encodeURIComponent(cursor)}` : "?limit=1000";
+        const res = await http(accountUrl + paths.bucket() + "/objects" + qs, {
+          headers: { authorization: "Bearer " + env.CLOUDFLARE_API_TOKEN },
+        }, "Reading deployment files");
+        const body = await res.json().catch(() => null);
+        const rows = body?.result;
+        const info = body?.result_info;
+        const hasNext = Array.isArray(rows) && rows.length === 1000 && info?.is_truncated === true &&
+          typeof info.cursor === "string" && info.cursor.length > 0 && !seenCursors.has(info.cursor);
+        const isLast = Array.isArray(rows) && rows.length < 1000 &&
+          (info == null || (!info.is_truncated && !info.cursor));
+        check(body?.success === true && (hasNext || isLast) &&
+          !body.cursor && !body.truncated && !body.is_truncated &&
+          !body.has_more && !body.continuation_token && !res.headers.has("link"),
+        "Could not verify a complete list of deployment files. Inspect the R2 bucket before removing this project.");
+        for (const row of rows) {
+          const key = row?.key;
+          check((key === object || isProjectObject(key)) && !files.has(key) &&
+            (row.etag === undefined || typeof row.etag === "string") &&
+            (row.size === undefined || (Number.isSafeInteger(row.size) && row.size >= 0)),
+          "Unexpected files in this deployment's R2 bucket. Back up and remove other files yourself before retrying.");
+          files.set(key, JSON.stringify([row.etag, row.size]));
+        }
+        if (!hasNext) break;
+        seenCursors.add(info.cursor);
+        cursor = info.cursor;
+      }
+      const hasSupervisor = files.delete(object);
+      return { bundles: files, hasSupervisor };
+    },
+    removeBundle(key) {
+      check(isProjectObject(key), "Only this project's files can be removed.");
+      return request(paths.bucket() + "/objects/" + key, "DELETE", undefined, false, true);
+    },
     async supervisorHash() {
       const bytes = await request(supervisor(), "GET", undefined, true, true);
       return bytes && sha(bytes);
@@ -256,10 +350,23 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
     async seed(keyHash) {
       const now = Date.now();
       await query("INSERT OR IGNORE INTO projects(project_id,tenant_id,name,created_at_ms) VALUES (?,?,?,?)",
-        [names.project, names.tenant, names.project, now]);
+        [names.project, names.tenant, state.projectSlug ?? names.project, now]);
       await query("INSERT OR IGNORE INTO environments(project_id,environment,created_at_ms,updated_at_ms) VALUES (?,?,?,?)",
         [names.project, "production", now, now]);
       await registerKey(names.key, keyHash);
+    },
+    async ensureTarget({ projectId = names.project, projectName = projectId, environment = "production", keyId, keyHash }) {
+      const now = Date.now();
+      await query("INSERT INTO projects(project_id,tenant_id,name,created_at_ms) VALUES (?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET name=excluded.name WHERE projects.tenant_id=excluded.tenant_id",
+        [projectId, names.tenant, projectName, now]);
+      await query("INSERT OR IGNORE INTO environments(project_id,environment,created_at_ms,updated_at_ms) VALUES (?,?,?,?)",
+        [projectId, environment, now, now]);
+      await registerKey(keyId, keyHash, { tenantId: names.tenant, projectId, environment });
+    },
+    async listCatalogProjects() {
+      const projects = await query("SELECT project_id, tenant_id, name FROM projects ORDER BY created_at_ms ASC");
+      const environments = await query("SELECT project_id, environment, default_release_id FROM environments ORDER BY created_at_ms ASC");
+      return { projects, environments };
     },
     async health(key) {
       const url = config().vars.CONTROL_PLANE_CALLBACK_URL;
@@ -273,37 +380,65 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
     },
     async smoke(apiKey, dir, log) {
       const projectRoot = mkdtempSync(join(dir, "probe-"));
+      let step = "prepare the cloud check";
       try {
-        const { deployProjectRelease } = await import("../packages/cli/dist/deployer.js");
+        const { deployProjectRelease } = await import(deployer.href);
         const { createTasksClient } = await import("@flaretask/sdk");
         mkdirSync(join(projectRoot, "workers"));
         writeFileSync(join(projectRoot, "package.json"), '{"private":true,"type":"module"}');
         writeFileSync(join(projectRoot, "workers/smoke.ts"), `
-          import { task } from "@flaretask/sdk";
+          import { task } from ${JSON.stringify(resolveDependency("@flaretask/sdk").replaceAll("\\", "/"))};
           export const smoke = task({
-            id: "flaretask.smoke", pool: "cloudflare", retry: { maxAttempts: 1 },
+            id: "flaretask.smoke", pool: "cloudflare",
+            // A brand new Container app can take a few seconds to accept its
+            // first start. Keep retries on the same harmless run and release.
+            retry: { maxAttempts: 4, initialDelayMs: 4000, maxDelayMs: 16000, randomize: false },
+            runtime: "${state.image === managedImage ? "node24-slim" : "node22-slim"}",
             async run(input: { value: number }) { return input.value * 2; }
           });`);
         const apiUrl = config().vars.CONTROL_PLANE_CALLBACK_URL;
-        const client = { apiUrl, apiKey, fetchImpl: (url, init) => {
+        const client = { apiUrl, apiKey, fetchImpl: async (url, init) => {
           check(new URL(url).origin === apiUrl, "Unexpected smoke check destination.");
-          return fetchImpl(url, { ...init, redirect: "error",
-            signal: AbortSignal.any([AbortSignal.timeout(40_000), ...(init?.signal ? [init.signal] : [])]) });
+          // A new workers.dev endpoint can take time to propagate. Only retry
+          // this dedicated check, with identical artifacts, release and run key.
+          for (let attempt = 0; ; attempt++) {
+            const response = await fetchImpl(url, { ...init, redirect: "error",
+              signal: AbortSignal.any([AbortSignal.timeout(40_000), ...(init?.signal ? [init.signal] : [])]) })
+              .catch(() => null);
+            if (response?.ok) return response;
+            const status = response?.status;
+            await response?.body?.cancel();
+            if (attempt >= 3 || init?.signal?.aborted || (status && status < 500 && ![404, 408, 429].includes(status))) {
+              throw new CloudError("Could not " + step + (status ? " (HTTP " + status + ")" : " (connection failed)") +
+                ". Check the project Dashboard and your connection, then retry from this folder.");
+            }
+            log("Waiting for the new cloud endpoint. Retrying the check…");
+            await delay(1000 * 2 ** attempt, undefined, { signal: init?.signal });
+          }
         } };
+        step = "upload the test task";
         const { releaseId } = await deployProjectRelease({
           ...client, projectRoot, outDir: join(projectRoot, "dist"), projectId: names.project,
           environment: "production", setAsDefault: false,
         });
         const sdk = createTasksClient({ ...client, preferredReleaseId: releaseId, defaultReleaseMode: "strict" });
-        const { runId } = await sdk.trigger("flaretask.smoke", { value: 21 });
+        step = "start the test run";
+        const { runId } = await sdk.trigger("flaretask.smoke", { value: 21 }, { idempotencyKey: randomUUID() });
+        step = "read the test result";
         log("Waiting for managed smoke run " + runId);
         const result = await sdk.waitForRun(runId, { maxWaitMs: 120_000 });
         // Print only known codes. Runtime error text may contain private URLs or secrets.
         if (!result.ok) {
           switch (result.error?.code) {
             case "CONTAINER_IMAGE_NOT_FOUND":
+              if (state.image === managedImage) {
+                throw new CloudError("CONTAINER_IMAGE_NOT_FOUND. Cloudflare could not find the built-in Node.js image. Check Containers availability in your account.");
+              }
               throw new CloudError("CONTAINER_IMAGE_NOT_FOUND. Verify the image digest and keep a registry tag pointing to it.");
             case "CONTAINER_START_FAILED":
+              if (state.image === managedImage) {
+                throw new CloudError("Cloudflare could not start the test container. Check Containers in your Cloudflare dashboard and wait a minute before retrying. Your tasks have not been activated.");
+              }
               throw new CloudError("CONTAINER_START_FAILED. Check the image, Supervisor bootstrap and container logs.");
             case "ACK_TIMEOUT":
               throw new CloudError("ACK_TIMEOUT. Check the run, container logs and callback URL before retrying.");
@@ -313,9 +448,116 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
         }
         check(result.output === 42, "Unexpected smoke task output. Inspect the run.");
         log("Managed smoke task returned 42. No change to the default release.");
+        return { runId, output: result.output };
+      } catch (error) {
+        if (error instanceof CloudError) throw error;
+        throw new CloudError("Could not " + step + ". Open the Dashboard to check for a running test before retrying.");
       } finally {
         rmSync(projectRoot, { recursive: true, force: true });
       }
     },
   };
+}
+
+export function installationNamesFor(name, nonce) {
+  const base = `ft-${name}-${nonce}`;
+  return {
+    worker: base, db: base + "-db", queue: base + "-events", bucket: base + "-files",
+    app: base + "-vm", repo: base + "-managedinstancedo-node22_slim",
+    tenant: base + "-tenant", project: base + "-project", key: base + "-key",
+  };
+}
+
+/**
+ * Discovers live FlareTask installations in a Cloudflare account directly from
+ * Cloudflare Resource APIs + D1 Catalog, enabling zero-secret-loss recovery on a
+ * new machine (`flaretask link`) and multi-project / multi-environment sharing.
+ */
+export async function discoverAccountDeployments(account, env, { fetchImpl = globalThis.fetch } = {}) {
+  check(/^[a-f0-9]{32}$/.test(account ?? ""), "Invalid Cloudflare account ID.");
+  check(typeof env?.CLOUDFLARE_API_TOKEN === "string" && env.CLOUDFLARE_API_TOKEN.length > 0,
+    "Cloudflare authentication token required to discover deployments.");
+  const accountUrl = `https://api.cloudflare.com/client/v4/accounts/${account}`;
+  const headers = { authorization: "Bearer " + env.CLOUDFLARE_API_TOKEN, "content-type": "application/json" };
+
+  async function cfGet(path) {
+    const res = await fetchImpl(accountUrl + path, {
+      method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(45_000),
+    }).catch(() => null);
+    if (!res || !res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return body?.success === true ? body.result : null;
+  }
+
+  const subRes = await cfGet("/workers/subdomain");
+  const subdomain = subRes?.subdomain;
+  if (!/^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/.test(subdomain ?? "")) return [];
+
+  const dbs = await cfGet("/d1/database");
+  if (!Array.isArray(dbs)) return [];
+
+  const discovered = [];
+  const pattern = /^ft-([a-z][a-z0-9-]{1,20}[a-z0-9])-([a-f0-9]{12})-db$/;
+
+  for (const dbRow of dbs) {
+    const match = typeof dbRow?.name === "string" ? pattern.exec(dbRow.name) : null;
+    if (!match || typeof dbRow?.uuid !== "string") continue;
+    const [, installName, nonce] = match;
+    const names = installationNamesFor(installName, nonce);
+    const candidateState = {
+      schema: 1,
+      name: installName,
+      nonce,
+      account,
+      phase: "ready",
+      linked: true,
+      names,
+      ids: { db: dbRow.uuid },
+      tags: [],
+      previousKeys: {},
+      cap: 4,
+      image: managedImage,
+      subdomain,
+    };
+
+    try {
+      const provider = cloudProvider(candidateState, env, { fetchImpl });
+      const [workerRow, bucketRow, queueRow, appRow] = await Promise.all([
+        provider.lookup("worker"),
+        provider.lookup("bucket"),
+        provider.lookup("queue"),
+        provider.lookup("app"),
+      ]);
+      if (!workerRow?.id || !bucketRow?.creation_date || !queueRow?.queue_id || !appRow?.id) continue;
+      candidateState.ids = {
+        db: dbRow.uuid,
+        bucket: bucketRow.creation_date,
+        queue: queueRow.queue_id,
+        worker: workerRow.id,
+        app: appRow.id,
+      };
+      const supervisor = await provider.supervisorHash();
+      if (!supervisor) continue;
+      candidateState.supervisor = supervisor;
+
+      const settings = await cfGet(`/workers/scripts/${names.worker}/settings`);
+      if (Array.isArray(settings?.bindings)) {
+        const capBinding = settings.bindings.find(b => b?.name === "MANAGED_MAX_INSTANCES" && typeof b?.text === "string");
+        const parsedCap = capBinding ? Number(capBinding.text) : NaN;
+        if (Number.isSafeInteger(parsedCap) && parsedCap > 0) candidateState.cap = parsedCap;
+      }
+
+      const catalog = await provider.listCatalogProjects();
+      discovered.push({
+        state: candidateState,
+        apiUrl: workerConfig(candidateState).vars.CONTROL_PLANE_CALLBACK_URL,
+        projects: Array.isArray(catalog.projects) ? catalog.projects : [],
+        environments: Array.isArray(catalog.environments) ? catalog.environments : [],
+      });
+    } catch {
+      // Skip incomplete or inaccessible installations cleanly.
+    }
+  }
+
+  return discovered;
 }

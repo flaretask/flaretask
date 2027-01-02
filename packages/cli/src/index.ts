@@ -5,12 +5,12 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { taskTarget, endpoint, handleOperation, safeFetch } from "./operations.js";
+import { taskTarget, resolveTaskTarget, endpoint, handleOperation, safeFetch } from "./operations.js";
 import { loadProjectConfig } from "./config-loader.js";
 import { scanProjectTasks } from "./scanner.js";
 import { buildProjectRelease } from "./builder.js";
 import { deployProjectRelease } from "./deployer.js";
-import { DevPullRunner } from "./dev-runner.js";
+import { DevPullRunner, startEmbeddedDevServer } from "./dev-runner.js";
 import { syncSecretsFromEnvFile } from "./secrets-sync.js";
 
 async function invoke(entry: string, args: string[], cwd: string) {
@@ -48,10 +48,23 @@ async function main(): Promise<void> {
   const cwdFlag = readFlag(args, "--cwd");
   const projectRoot = cwdFlag ? path.resolve(invokeBaseDir, cwdFlag) : invokeBaseDir;
 
-  if (command === "scan" || command === "deploy") checkFlags(args.slice(1), ["--cwd"]);
+  if (["scan", "remove"].includes(command)) checkFlags(args.slice(1), ["--cwd"]);
+  if (command === "dashboard") checkFlags(args.slice(1), ["--cwd", "--env"]);
+  if (command === "env") checkFlags(args.slice(1), ["--cwd", "--write", "--env"]);
+  if (command === "link") checkFlags(args.slice(1), ["--cwd", "--env", "--project", "--worker"], ["--shared"]);
+  if (command === "deploy") checkFlags(args.slice(1), ["--cwd", "--cap", "--env", "--project"], ["--dry-run", "--shared"]);
+  const explicitTarget = ["API_URL", "API_KEY", "ENV", "PROJECT_ID"].some(key =>
+    process.env["TASK_PLATFORM_" + key] !== undefined);
+  if (["cloud", "dashboard", "env", "link", "remove"].includes(command) ||
+      (command === "deploy" && (!explicitTarget || args.includes("--dry-run")))) {
+    const module = new URL(import.meta.url.endsWith(".ts") ? "../../../scripts/cloud-deploy.mjs" : "./cloud/cloud-deploy.mjs", import.meta.url);
+    const { projectCommand } = await import(module.href);
+    await projectCommand(projectRoot, command, args.slice(1));
+    return;
+  }
   if (command === "build") checkFlags(args.slice(1), ["--cwd", "--out"]);
   if (command === "secrets" && args[1] === "sync") {
-    checkFlags(args.slice(2), ["--cwd", "--env-file", "--pools"], ["--dry-run"]);
+    checkFlags(args.slice(2), ["--cwd", "--env-file", "--pools", "--env"], ["--dry-run"]);
   }
   switch (command) {
     case "init":
@@ -70,9 +83,10 @@ async function main(): Promise<void> {
         }
         const { config, configPath } = await loadProjectConfig(projectRoot);
         const result = scanProjectTasks({ projectRoot, dirs: config.dirs, includeFiles: config.build.includeFiles });
+        const guidedReady = fs.existsSync(path.join(projectRoot, ".flaretask/.local-data/cloud/production/manifest.json"));
         console.log(JSON.stringify({ node: process.version, projectRoot, configPath,
           tasks: result.allTaskIds, duplicates: result.duplicateTaskIds, diagnostics: result.diagnostics,
-          remoteConfigured: Boolean(process.env.TASK_PLATFORM_API_URL && process.env.TASK_PLATFORM_API_KEY),
+          remoteConfigured: Boolean((process.env.TASK_PLATFORM_API_URL && process.env.TASK_PLATFORM_API_KEY) || guidedReady),
         }, null, 2));
         if (!result.allTaskIds.length || result.duplicateTaskIds.length || result.diagnostics.length) {
           console.error("Check task.config.ts and export at least one task. Run flaretask scan for details.");
@@ -87,7 +101,7 @@ async function main(): Promise<void> {
       return invoke(entry, args, invokeBaseDir);
     }
     case "runs": case "logs": case "trigger":
-      return handleOperation(args);
+      return handleOperation(args, projectRoot);
     case "scan": {
       const { config } = await loadProjectConfig(projectRoot);
       const result = scanProjectTasks({
@@ -141,6 +155,9 @@ async function main(): Promise<void> {
       break;
     }
     case "deploy": {
+      if (!process.env.TASK_PLATFORM_API_URL) {
+        throw new Error("Set TASK_PLATFORM_API_URL for an existing target or unset the TASK_PLATFORM_* settings for guided setup.");
+      }
       const { config } = await loadProjectConfig(projectRoot);
       const { apiUrl, apiKey, local } = taskTarget();
       if (!local && (!process.env.TASK_PLATFORM_PROJECT_ID || !process.env.TASK_PLATFORM_ENV)) {
@@ -161,13 +178,57 @@ async function main(): Promise<void> {
       break;
     }
     case "dev": {
-      const flags = ["--no-open", "--no-watch", "--once"];
-      checkFlags(args.slice(1), ["--cwd"], [...flags, "--pull"]);
-      const launcher = path.join(projectRoot, "packages/local/dist/index.mjs");
-      if (!args.includes("--pull") && fs.existsSync(launcher) && fs.existsSync(path.join(projectRoot, "trigger.ts"))) {
-        return invoke(launcher, ["dev", ...flags.filter(f => args.includes(f))], projectRoot);
+      const starterSwitchFlags = ["--no-open", "--no-watch", "--no-trigger", "--once"];
+      checkFlags(args.slice(1), ["--cwd", "--port", "--write-env"], [...starterSwitchFlags, "--pull", "--server"]);
+      const portFlag = readFlag(args, "--port");
+      const parsedPort = portFlag !== undefined ? Number(portFlag) : undefined;
+      if (parsedPort !== undefined && (!Number.isSafeInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535)) {
+        throw new Error("Use --port with an integer between 0 and 65535.");
       }
-      if (flags.some(f => args.includes(f))) throw new Error("Local flags require a generated starter project.");
+      const writeEnvPath = readFlag(args, "--write-env");
+      const vendoredLauncher = path.join(projectRoot, "packages/local/dist/index.mjs");
+      let launcher: string | null = fs.existsSync(vendoredLauncher) ? vendoredLauncher : null;
+      if (!launcher) {
+        try {
+          launcher = fileURLToPath(import.meta.resolve("@flaretask/local/dist/index.mjs"));
+        } catch {
+          launcher = null;
+        }
+      }
+      const isStarterDefault =
+        !args.includes("--pull") &&
+        !args.includes("--server") &&
+        portFlag === undefined &&
+        writeEnvPath === undefined &&
+        launcher !== null &&
+        fs.existsSync(path.join(projectRoot, "trigger.ts"));
+
+      if (isStarterDefault && launcher) {
+        return invoke(launcher, ["dev", ...starterSwitchFlags.filter(f => args.includes(f))], projectRoot);
+      }
+
+      if (!args.includes("--pull")) {
+        const handle = await startEmbeddedDevServer({
+          projectRoot,
+          port: parsedPort,
+          writeEnvPath,
+          openBrowser: !args.includes("--no-open"),
+          watchFiles: !args.includes("--no-watch"),
+          once: args.includes("--once"),
+        });
+        if (args.includes("--once")) {
+          await handle.close();
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          const onStop = () => resolve();
+          process.once("SIGINT", onStop);
+          process.once("SIGTERM", onStop);
+        });
+        await handle.close();
+        return;
+      }
+
       const { config } = await loadProjectConfig(projectRoot);
       const wsUrl =
         process.env.TASK_PLATFORM_WS_URL ??
@@ -194,8 +255,9 @@ async function main(): Promise<void> {
     }
     case "secrets": {
       const sub = args[1];
-      if (sub !== "sync") return handleOperation(args);
-      const { apiUrl, apiKey } = args.includes("--dry-run") ? { apiUrl: "", apiKey: "" } : taskTarget();
+      if (sub !== "sync") return handleOperation(args, projectRoot);
+      const envName = readFlag(args, "--env");
+      const { apiUrl, apiKey } = args.includes("--dry-run") ? { apiUrl: "", apiKey: "" } : await resolveTaskTarget(projectRoot, envName);
       const envFileFlag = readFlag(args, "--env-file") ?? ".env";
       const poolsFlag = readFlag(args, "--pools");
       const allowedPools = poolsFlag
@@ -218,22 +280,31 @@ async function main(): Promise<void> {
     }
     default: {
       if (!["help", "--help", "-h"].includes(command)) throw new Error("Unknown command. Use flaretask help.");
-      console.log(`flaretask v0.2.1
+      console.log(`flaretask v0.3.0
 
 Usage:
   flaretask init [directory] [--template basic|tour] [--yes] [--no-install]
-  flaretask doctor                                             Inspect local project configuration
+  flaretask dev    [--cwd <dir>] [--port <n>] [--write-env <file>] [--no-trigger] Start local server & Dashboard
+  flaretask deploy [--cwd <dir>] [--env <name>] [--cap <n>] [--shared] [--dry-run]
+  flaretask link   [--cwd <dir>] [--env <name>] [--project <id>] [--worker <name>] [--shared]
+  flaretask dashboard [--cwd <dir>] [--env <name>]             Open your Cloudflare deployment
+  flaretask env    [--cwd <dir>] [--env <name>] [--write <file>] Show or write server variables for your app
+  flaretask remove [--cwd <dir>]                               Confirm permanent removal of this cloud deployment
+  flaretask doctor                                             Check this project
+
+Manage tasks:
   flaretask trigger TASK [--input JSON] [--release ID]
   flaretask runs list [--limit N] | runs inspect ID | runs cancel ID
   flaretask runs retry ID --yes [--input JSON] [--latest]      Start a new run, possibly repeating external effects
   flaretask logs ID [--follow]
   flaretask secrets list | secrets set NAME --from-env VARIABLE [--pools LIST]
   flaretask agent start | agent status                         Status checks configuration and service health
+  flaretask cloud doctor --name production --remote            Check your guided deployment
+  flaretask cloud --help                                       Manage a guided deployment
   flaretask plan|setup|doctor|upgrade|destroy --name NAME       Infrastructure commands from a source checkout
   flaretask scan   [--cwd <dir>]                               Scan task dirs (task.config.ts), detect Next.js imports, compute taskContentHash
   flaretask build  [--cwd <dir>] [--out <dir>]                 Build two-layer R2 code/deps bundles (with externals) & smoke-verify tasks
-  flaretask deploy [--cwd <dir>]                               Build, upload content-addressed bundles to R2, and publish release
-  flaretask dev    [--cwd <dir>]                               Launch the starter locally or join an existing development pool (--pull)
+  flaretask dev --pull [--cwd <dir>]                          Join an existing development pool
   flaretask secrets sync --env-file <path> [--pools p1,p2]     Bulk-encrypt & upload .env secrets to Control Plane vault
 `);
     }

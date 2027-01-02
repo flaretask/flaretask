@@ -1,87 +1,55 @@
-# Core concepts
+# How FlareTask works
 
-A task defines what to do. A run records a request to do it, and each attempt represents one execution of that request.
+You don’t need to know FlareTask’s internals to deploy and run tasks—`npm run dev` and `npm run deploy` set everything up automatically. Read this page whenever you’re curious about what happens behind the scenes on your laptop and on Cloudflare.
 
-## Run the same task locally
+## 1. Three core nouns: Task, Run and Attempt
 
-The [starter](./quickstart) runs the gateway Worker, Durable Objects, D1, R2 and Queues on your computer using Miniflare. The local Supervisor loads your published task bundle in a Node.js child process. It needs neither Docker nor a cloud account. The Dashboard reads the local control plane. The hosted version can start a Cloudflare Container for that same task instead.
+- **Task** — The TypeScript recipe you write in `workers/` (for example `report.summary`).
+- **Run** — One request to execute a task with specific input JSON (identified by a `runId` like `run_s0_...`).
+- **Attempt** — One try at executing that run. If Attempt 1 hits a temporary network error, Attempt 2 runs a couple of seconds later under the **exact same `runId`**.
+
+## 2. How `npm run dev` works locally without Docker
+
+When you run `npm run dev` in a starter project, FlareTask uses Cloudflare’s **Miniflare** engine to run the exact same Worker, Durable Objects, D1 database, R2 storage and Queues right inside Node.js on your laptop—and spawns an isolated Node.js child process to execute your task code:
 
 ```text
-trigger.ts → Worker → Scheduler → Supervisor → task process
-                          ↑                        │
-                          └──── result or error ───┘
+trigger.ts ──▶ Local Worker ──▶ Scheduler DO ──▶ Local Supervisor ──▶ Your task process
+                                      ▲                                      │
+                                      └───────── live logs & output ─────────┘
 ```
 
-Use `npm run dev` to follow your own changes or `npm run tour` to see what happens when a task fails or waits for approval. These sessions store local history under `.flaretask/local/`. One-shot sessions use temporary storage.
+Because both local dev and Cloudflare use the same scheduling engine, queues, retries, Cron alarms and workflow checkpoints behave identically on your computer and in the cloud.
 
-## Where Cloudflare fits
+## 3. Which Cloudflare services run your tasks in the cloud
 
-FlareTask can run entirely on Cloudflare. You can also [connect your own servers](./runners) when a task needs access to a private network or specific hardware.
+By default, FlareTask runs **100% on your Cloudflare account** with zero external servers:
 
 | Cloudflare service | What FlareTask uses it for |
 | --- | --- |
-| [Workers](https://developers.cloudflare.com/workers/) | Receive API requests, check credentials and handle execution callbacks |
-| [Durable Objects](https://developers.cloudflare.com/durable-objects/) | Store run state and checkpoints, manage the task queue, schedule retries and dispatch work |
-| [Containers](https://developers.cloudflare.com/containers/) | Execute published tasks in the managed pool |
-| [R2](https://developers.cloudflare.com/r2/) | Store code, dependencies, large inputs, logs and artifacts |
-| [Queues](https://developers.cloudflare.com/queues/) | Deliver run status events to the Worker that updates the search index |
-| [D1](https://developers.cloudflare.com/d1/) | Store project and release metadata, searchable run records and dead letters |
+| **[Workers](https://developers.cloudflare.com/workers/)** | Authenticates API requests, serves `/console` (your Dashboard) and handles runner callbacks |
+| **[Durable Objects](https://developers.cloudflare.com/durable-objects/)** | SQLite-backed **Scheduler** (queues, concurrency limits, retries, Cron alarms, workflow waits) plus **Instance / Pool** coordinators |
+| **[Containers](https://developers.cloudflare.com/containers/)** | Runs your bundled Node.js 24 tasks in isolated containers in parallel (`--cap 4` by default) |
+| **[R2](https://developers.cloudflare.com/r2/)** | Stores code bundles, streamed log chunks, uploaded artifacts, and large (`>128 KiB`) inputs or outputs |
+| **[Queues](https://developers.cloudflare.com/queues/)** | Streams run state-change events asynchronously from the scheduler outbox to the search index |
+| **[D1](https://developers.cloudflare.com/d1/)** | Stores encrypted runtime secrets, releases, runner permissions, dead-letter records and the 30-day searchable run index |
 
-The task queue shown in the diagram belongs to the scheduler Durable Object. Cloudflare Queues carries status events after a run changes state.
+*(Need a task to reach an internal VPC database or a local GPU? You can optionally point specific tasks to [self-hosted servers](./runners) while Cloudflare still handles queuing, retries and monitoring—try switching between **Cloudflare** and **Self-hosted** in the [interactive architecture diagram](/#how-it-works).)*
 
-In the [interactive diagram](/#how-it-works), select **Self-hosted** to see which parts of FlareTask stay on Cloudflare. The cloud boundary narrows around the scheduler and queue. When you publish tasks, FlareTask stores the code and dependencies in R2. With managed execution, Cloudflare also runs the code in Containers. With self-hosted execution, an agent downloads the published code and runs it on your servers. Cloudflare still tracks the run, handles retries and dispatches queued work.
+## 4. Life of a cloud run from start to finish
 
-In the demo, your app keeps submitting four independent types of work as you switch modes. Your app can be a website backend, an API or a Cloudflare Worker. It only submits requests and does not need to run a task agent. In self-hosted mode, reduce the server count to zero and watch tasks queue up on Cloudflare. The simulation pauses new requests at 12 waiting runs. Adding a server lets work resume. Actual concurrency depends on [queue limits](./queues) and available capacity.
+1. **Publish (`npm run deploy`)**: The CLI bundles your TypeScript tasks, verifies exports locally, uploads checksummed archives to R2 and registers a `ready` release manifest.
+2. **Accept (`tasks.trigger`)**: The gateway Worker verifies your API key, offloads payloads larger than `128 KiB` to R2, picks a scheduler shard (co-locating matching `concurrencyKey` or `queue` runs) and returns `runId` immediately.
+3. **Schedule & dispatch**: The Scheduler Durable Object checks `idempotencyKey` and concurrency limits in SQLite, then coordinates capacity via an event-driven waiter queue (`ManagedCapacityDO`) to allocate a warm Cloudflare Container (multiplexing up to **16 concurrent `machine: "io"` tasks** on a single container, or isolating heavy `basic`/`standard-*` tasks 1-per-container).
+4. **Execute & stream**: Inside the container, the Supervisor spawns a fresh Node.js child process with a tier-appropriate V8 memory limit and process-tree cleanup, streams logs to R2 every 2.5 seconds, renews its execution lease via heartbeats, and reports the final JSON output (waking `/wait` listeners instantaneously with zero polling).
+5. **Retain, alert & clean up**: Live run state stays hot in the Scheduler Durable Object for **7 days**, remains queryable—including full inline or signed R2 `output`—via the D1 archive index for **30 days**, sends HMAC-SHA256 signed DLQ alert webhooks on terminal failures if configured, and cleans up expired D1/R2 records via indexed throttled GC afterward.
 
-## Follow a run
+## 5. How paused workflows save compute
 
-Imagine a user requests a summary of two numbers. Your server submits `report.summary` with `{ rows: [2, 3] }` and receives a `runId`. It can return the ID to an authorized user while FlareTask processes the report.
+When a [`workflow()`](./workflows) hits `await ctx.sleep("24h")` or `await ctx.waitForApproval("publish")`, the Scheduler Durable Object records the wait in SQLite and **immediately releases the container lease**. No container stays awake during those 24 hours. When the timer fires or an approval arrives, the scheduler queues the same `runId` again, and a fresh process replays straight past already-committed `ctx.step(...)` checkpoints to run the next lines of code.
 
-| Stage | What happens |
-| --- | --- |
-| Publish | The CLI builds a release manifest and uploads code and dependency archives to R2. The manifest identifies tasks, schedules, execution settings and bundle digests |
-| Accept | The gateway Worker authenticates the project and environment, resolves the release and selects a scheduler shard using the idempotency key. Inputs over 128 KiB go to R2 |
-| Schedule | A Scheduler Durable Object records the run in SQLite, checks idempotency, waits for any start time and enforces concurrency within its shard |
-| Dispatch | For managed work, an Instance Durable Object starts or reuses a container. For a connected runner, a Pool Durable Object matches work to capacity over WebSocket |
-| Execute | The runner acknowledges a lease, runs the task and renews the lease while active. It reports the result under the same attempt and lease IDs |
-| Read | Run detail comes from the scheduler. Events flow through an outbox and Cloudflare Queues to a D1 index for searches and dead letters. R2 stores logs, artifacts and large payloads |
+## 6. At-least-once execution & safe side effects
 
-A **release** identifies a published snapshot. A **pool** selects where the work runs. A **queue** limits how many runs can occupy capacity at once. Multiple scheduler shards maintain separate concurrency counts. See [queues and concurrency](./queues).
-
-Managed capacity is shared across the container application. If all instances are busy, eligible runs stay queued without spending an attempt. Under pressure the scheduler can reclaim an idle container for another environment. An active task keeps its slot. A cold start still takes time.
-
-## Pause and resume a workflow
-
-A [workflow](./workflows) is a task with durable waits. At a wait, the scheduler stores the pending timer, event or child ID in Durable Object SQLite, ends the execution lease and releases capacity. A timer alarm, a matching event or a finished child queues the same run again. The runner replays the workflow from the beginning using committed steps and completed waits. FlareTask handles this on its existing scheduler, with no Cloudflare Workflows binding to configure.
-
-## Read the state
-
-Most runs move from `queued` to `leased`, then `running` and `succeeded`. A run can also wait for a release or a scheduled start, retry after a failed attempt, or finish without a result.
-
-| State | Meaning |
-| --- | --- |
-| `waiting_release` | The requested release is still being prepared |
-| `scheduled` | The earliest execution time is in the future |
-| `queued` | The run is eligible and needs capacity |
-| `leased` | One runner holds the lease and must acknowledge it |
-| `running` | The runner has acknowledged the attempt |
-| `waiting` | A workflow is suspended. Its timer, event or child can wake it without consuming a retry |
-| `retry_wait` | A retryable failure or expired lease triggered a backoff interval |
-| `cancelling` | A stop has been requested for an active attempt |
-| `succeeded`, `failed`, `cancelled` | Terminal states. Starting over creates a new run |
-
-Use [run detail](./runs) when you need current state. The list view can lag or skip intermediate states because it reads an index.
-
-## What survives a failure
-
-Suppose attempt 1 finishes an external write and the machine disconnects before reporting success. Once its lease expires, the scheduler can start attempt 2 if the retry budget allows it. Both attempts belong to the same run and the same published release, even after the environment default changes. A late result from the old lease cannot replace the current result.
-
-**External effects can happen more than once.** The scheduler cannot tell whether the external write succeeded. Use a stable business key at the destination, such as an order ID protected by a unique constraint. Keep this separate from three FlareTask mechanisms.
-
-- A [trigger idempotency key](./queues) deduplicates matching submissions during a bounded window. Reusing it with a different task or serialized input can cause a conflict.
-- A [step checkpoint](./workflows) can reuse a recorded result on another attempt of this run. A crash after the write but before the checkpoint still leaves a gap.
-- Cancellation requests a stop. It cannot undo a committed transaction or withdraw a delivered message.
-
-## Decide where to execute
-
-Managed and self-hosted runners load published bundles. A development runner loads local source each time, so editing files can change a later attempt. For consistent version testing, publish the bundle and use a managed or self-hosted pool. See [runners](./runners) and [deployments](./deployment).
+Like every distributed job queue, if a machine loses power *after* charging a credit card but *before* reporting `complete`, the lease expires and the scheduler retries the task. Keep external side effects safe with three habits:
+- Pass **`idempotencyKey`** to `tasks.trigger(...)` so duplicate clicks or webhook retries don't create a second run.
+- Wrap multi-step side effects in **`ctx.step(...)`** so later steps failing don't re-run earlier steps.
+- Pass **`ctx.idempotencyKey`** (or a unique database order ID) to downstream APIs like Stripe or Resend so even a mid-flight retry never double-charges.

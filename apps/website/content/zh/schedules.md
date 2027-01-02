@@ -1,69 +1,95 @@
-# 定时任务与时区
+# 定时任务（Cron）
 
-用 `schedules.task` 定义重复执行的任务。把 Cron 表达式和时区写进任务定义，FlareTask 在切换默认版本时同步计划。调度器通过 [Durable Object Alarms](https://developers.cloudflare.com/durable-objects/api/alarms/) 在指定时间唤醒并处理到期任务。
+想让某个任务每天早上 9 点自动汇总日报、每 5 分钟同步一次状态，或者每月 1 号自动生成账单？用 `schedules.task()` 写上 Cron 表达式和时区即可，不需要额外配置外部定时器。
 
-## 每个工作日上午九点执行
+> [!TIP] 只是想「用户注册 24 小时后发一封跟进邮件」？
+> 这种针对单个用户的**一次性延迟**不需要写 Cron 定时任务！直接在调用普通任务时传 `{ delay: "24h" }` 更简单——详见[并发、延迟与防重](./queues)。
 
-在 `workers/digest.ts` 中导出下面的任务。它以计划触发时间计算上海当地日期，即使队列发生延迟，也能归到正确的业务日。
+## 1. 写一个定时任务
+
+新建 `workers/digest.ts` 并导出一个 `schedules.task`：
 
 ```ts
-import { queue, schedules } from "@flaretask/sdk"
+import { schedules } from "@flaretask/sdk"
 
-export const digest = schedules.task({
+export const weekdayDigest = schedules.task({
   id: "digest.weekday",
-  cron: { pattern: "0 9 * * 1-5", timezone: "Asia/Shanghai" },
-  queue: queue({ name: "digests", concurrencyLimit: 1 }),
-  async run({ timestamp, timezone, scheduledAt, scheduleId }, ctx) {
-    const day = new Intl.DateTimeFormat("en-CA", {
+  cron: {
+    pattern: "0 9 * * 1-5",
+    timezone: "Asia/Shanghai",
+  },
+  async run({ timestamp, timezone }, ctx) {
+    const localDate = new Intl.DateTimeFormat("en-CA", {
       timeZone: timezone,
       dateStyle: "short",
     }).format(timestamp)
-    ctx.logger.info("Preparing digest", { scheduleId, scheduledAt, day })
-    return { day }
+
+    ctx.logger.info("开始生成早报", { localDate, timezone })
+    // 在这里查询昨日数据、发送飞书/企微/邮件通知等
+    return { sentForDate: localDate }
   },
 })
 ```
 
-`1-5` 指周一至周五，法定节假日仍需在业务代码中处理。只需 UTC 时，可以把 `cron` 简写为 `"0 1 * * 1-5"`。也可以搭配顶层 `timezone` 字段，Cron 对象内的 `timezone` 优先。
+- `0 9 * * 1-5` 代表**每周一至周五（`1-5`）上午 9:00**。
+- `timezone` 支持所有标准时区名称（例如中国时间填 `"Asia/Shanghai"`，美东填 `"America/New_York"`，默认 `"UTC"`）。如果直接按 UTC 计时，也可以简写成 `cron: "0 1 * * 1-5"`。
 
-## 读取计划时间
+## 2. 在本地立刻手动测一次（不用等到明天早上 9 点！）
 
-| 输入字段 | 含义 |
-| --- | --- |
-| `scheduledAt` | 计划触发时刻的 UTC ISO 字符串 |
-| `timestamp` | SDK 从 `scheduledAt` 创建的 `Date` 对象 |
-| `timezone` | IANA 时区名，默认 `UTC` |
-| `scheduleId` | 计划标识，类型为可选字符串。CLI 构建的计划使用 `sched_` 加任务 ID |
+很多新手写完定时任务会犯愁：「我现在怎么知道它写对了没有？」在本地运行 `npm run dev` 时，你可以随时手动触发它：
 
-使用 `timestamp` 和 `timezone` 计算业务日期。`Date.now()` 表示执行器当前时间，两者可能相差一次排队或重试的时间。
-
-## 编写五段 Cron
-
-从左到右依次是分钟、小时、月内日期、月份和星期。取值分别为 0–59、0–23、1–31、1–12 和 0–7。0 和 7 都表示星期日。支持星号、数字、范围、逗号列表和步长。请使用数字表达月份与星期。
-
-| 表达式 | 触发时间 |
-| --- | --- |
-| `*/5 * * * *` | 每五分钟一次 |
-| `15 8,18 * * *` | 每天 08:15 和 18:15 |
-| `0 9-17 * * 1-5` | 周一至周五 09:00 到 17:00 每整点 |
-| `0 0 1 * *` | 每月一日零点 |
-
-月内日期和星期同时受限时，两个条件必须同时满足。调度器在未来 366 天内寻找下一个匹配分钟。对于包含 2 月 29 日的表达式，搜索范围扩展到八年，以覆盖世纪平年。涉及夏令时时，本地时刻可能缺失或重复。按固定时间间隔运行的任务可选用 UTC。
-
-## 发布、检查和更新
-
-以下步骤使用[从 npm 安装的完整版 CLI](./cli)。入门项目中的 `npm run deploy` 保留当前默认版本，不会激活新计划。
-
-1. 运行 `flaretask build` 并检查清单中的计划、时区和任务 ID。
-2. 用 `flaretask deploy` 发布，确认该版本已成为目标环境的默认版本。切换默认版本或回滚时，控制面重新计算下次触发时间，并停用新清单中缺失的旧计划。
-3. 在控制台查看计划，或使用项目密钥请求 `GET /v1/schedules`。已触发的运行可按 `schedule` 或 `schedule:<scheduleId>` 标签查询。
+- **在本地网页控制台点一下触发**：打开 `npm run dev` 终端打印的本地 Dashboard 链接，在手动触发区域填入任务 ID `digest.weekday`，输入 JSON `{"scheduledAt":"2027-01-04T01:00:00Z","timezone":"Asia/Shanghai"}`，点击提交就能立刻跑一次！
+- **或者临时写在 `trigger.ts` 里保存自动跑**：
 
 ```ts
-import { runs } from "@flaretask/sdk"
+import { tasks } from "@flaretask/sdk"
 
-for await (const run of runs.list({ tag: "schedule:sched_digest.weekday", limit: 10 })) {
-  console.log(run.id, run.status, run.createdAt.toISOString())
-}
+await tasks.trigger("digest.weekday", {
+  scheduledAt: new Date().toISOString(),
+  timezone: "Asia/Shanghai",
+})
 ```
 
-每个触发时刻使用 `cron:<scheduleId>:<epochSeconds>` 作为幂等键。若调度器错过多个周期，它会处理已记录的到期时刻，再计算当前时间之后的下一次触发。需要逐期补跑的业务应另存已处理的时间范围。只需执行一次时，用[延迟触发](./queues)。
+每次保存代码，本地就会立刻执行并打印结果，调通之后再恢复 `trigger.ts` 即可。
+
+## 3. 部署上线、查看下次执行时间与关闭定时
+
+本地验证通过后，按 **Ctrl+C** 停止开发模式并部署：
+
+```sh
+npm run deploy
+```
+
+1. **确认定时清单**：部署确认时，终端会清楚列出本次即将启用或停用的定时计划，核对无误后输入 `y` 回车。
+2. **在控制台查看下次触发时间**：运行 `npm run dashboard` 打开云端控制台，切换到 **Schedules（定时计划）** 标签页，就能看到 `digest.weekday` 的 Cron 规则以及精确的下次运行时间。
+3. **修改时间或停用**：修改代码里的 `cron` 表达式（或者直接删掉这个定时任务文件），再次执行 `npm run deploy`，云端就会自动更新计划并停用已移除的旧定时任务！
+
+## 4. 常用五段式 Cron 速查表
+
+五段式 Cron 从左到右依次为：**`分钟` (0–59) · `小时` (0–23) · `每月几号` (1–31) · `月份` (1–12) · `星期几` (0–7，0 和 7 都代表周日)**。
+
+| Cron 表达式 | 什么时候自动执行 |
+| --- | --- |
+| `*/5 * * * *` | 每隔 5 分钟执行一次 |
+| `0 * * * *` | 每小时整点执行一次 |
+| `0 9 * * *` | 每天早上 9:00 |
+| `0 9 * * 1-5` | 每周一至周五早上 9:00（工作日） |
+| `15 8,18 * * *` | 每天早上 8:15 和下午 18:15 各一次 |
+| `0 0 1 * *` | 每月 1 号凌晨 00:00 |
+
+## 5. 任务函数会收到哪些时间参数？
+
+| 参数字段 | 作用说明 |
+| --- | --- |
+| `timestamp` | JavaScript `Date` 对象，代表**计划应当触发的那一刻** |
+| `scheduledAt` | 同一个计划触发时刻的 UTC ISO 字符串 |
+| `timezone` | 你设置的时区名称（默认 `"UTC"`） |
+| `scheduleId` | 定时计划编号（格式为 `sched_<任务ID>`） |
+
+> [!TIP] 统计日报日期时，优先用参数里的 `timestamp` 而不是 `new Date()`
+> 假设某个任务定在 `23:59` 跑，如果排队或容器冷启动花了几秒钟跨过了零点，`new Date()` 就变成第二天了；而参数里的 `timestamp` 始终精确对应计划触发的那一分钟，算出来的报表日期永远不会错位。
+
+> [!DETAILS] 底层细节：防重触发、筛选记录与夏令时
+> - **天然防重复**：FlareTask 基于 Cloudflare Durable Object Alarms 驱动定时调度，每次触发都会绑定唯一幂等键 `cron:<scheduleId>:<秒级时间戳>`，不会重复触发同一时刻的任务。
+> - **一键筛选所有定时运行记录**：系统会自动给定时触发的记录打上 `schedule` 和 `schedule:sched_<任务ID>` 标签，方便在控制台或 `runs.list({ tag: "schedule" })` 中单独筛选。
+> - **夏令时注意**：中国时区（`Asia/Shanghai`）无夏令时影响；若面向欧美时区且要求绝对均匀的时间间隔，建议选用 `"UTC"`。

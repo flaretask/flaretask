@@ -4,6 +4,7 @@ export const TargetArchSchema = z.enum(["linux/amd64", "linux/arm64"]);
 export type TargetArch = z.infer<typeof TargetArchSchema>;
 
 export const RuntimeProfileSchema = z.enum([
+  "node24-slim",
   "node22-slim",
   "node22-media",
   "node22-browser",
@@ -19,6 +20,7 @@ export const BundleRefSchema = z.object({
 export type BundleRef = z.infer<typeof BundleRefSchema>;
 
 export const MachinePresetSchema = z.enum([
+  "io",
   "lite",
   "basic",
   "standard-1",

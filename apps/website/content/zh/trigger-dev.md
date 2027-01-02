@@ -1,16 +1,24 @@
-# 从 Trigger.dev 迁移一个任务
+# 从 Trigger.dev 迁移到 FlareTask
 
-先选一个可以核对输出、不会发送通知、扣款或改写生产数据的任务。验证 FlareTask 的执行结果后，再切换现有的调用方和定时计划。
+FlareTask 的 SDK 设计保持了 TypeScript 开发者最直觉的写法（`task`、`schemaTask`、`queue`、`schedules.task`、`tasks.trigger`、`runs.retrieve`）。把一个现有的 Trigger.dev v3 任务迁移到你自己的 Cloudflare 账号上，通常只需要改一行包名和少量长休眠写法。
 
-## 跑通对照用例
+## 1. 核心概念与写法对照表
 
-先按[快速开始](./quickstart)用 `npm create flaretask@latest my-jobs` 创建独立的 TypeScript 项目。进入 `my-jobs` 运行 `npm run dev`，在终端给出的控制台链接中查看 `report.summary`。输入 `[2, 3]` 时，平均值应为 `"2.50"`。
+| Trigger.dev v3 常见写法 | FlareTask 对应写法 | 迁移时留意这一处差异 |
+| --- | --- | --- |
+| `task({ id, run })` | `@flaretask/sdk` 的 `task({ id, run })` | 结构一致；上下文 `ctx` 作为第二个参数 `run(payload, ctx)` 传入 |
+| `schemaTask({ id, schema, run })` | `schemaTask({ id, schema, run })` | 同时兼容 Zod 3 和 Zod 4 |
+| `queue({ name, concurrencyLimit })` | `queue({ name, concurrencyLimit })` | 完全一致；单客户并发限流直接配在任务的 `concurrency: { key, limit }` 上 |
+| `schedules.task({ id, cron, run })` | `schedules.task({ id, cron: { pattern, timezone }, run })` | 执行 `flaretask deploy` 时自动按代码同步启用或停用计划 |
+| `tasks.trigger<typeof myTask>(id, payload)` | `tasks.trigger<typeof myTask>(id, payload, options)` | 返回 `{ id, runId, releaseId, deduplicated }` |
+| `myTask.triggerAndWait(payload)` | 在 [`workflow()`](./workflows) 中用 **`await ctx.run(子任务, payload)`** *（普通 `task` 仍支持 `triggerAndWait`）* | `workflow()` + `ctx.run` 在等待子任务期间会自动释放父容器名额！ |
+| `wait.for({ hours: 24 })` / Waitpoints | 在 `workflow()` 中用 **`await ctx.sleep("24h")`**、**`ctx.waitForEvent`**、**`ctx.waitForApproval`** | 等待状态持久保存在 Durable Objects 中，休眠期间零容器开销 |
+| `AbortTaskRunError` / `retry.onThrow` | `@flaretask/sdk` 同名导出 | 导入即可原样使用 |
+| Trigger.dev 云端环境变量 | [FlareTask 运行时密钥](./secrets)（`npm run dashboard` → **Secrets** 或 `flaretask secrets sync`） | AES-256-GCM 加密保存在你自己的 Cloudflare D1 数据库中 |
 
-列出原任务的 ID、输入校验、输出、超时、重试策略、队列、密钥、定时计划和调用方。标记会发起外部请求的步骤。把计算逻辑提取到普通 TypeScript 函数中，让两个处理函数用相同的输入做测试。
+## 2. 任务代码迁移示例
 
-## 移植任务处理函数
-
-下面以报表任务为例。替换入门项目中的 `workers/report.ts`，保留导出名和 ID，这样已有的 `trigger.ts` 可以直接调用。示例增加了队列和明确的重试次数。
+建议先挑一个没有扣费或群发副作用的计算/同步任务做对照验证。只需把导入包名替换为 `@flaretask/sdk`：
 
 ```ts
 import { queue, schemaTask } from "@flaretask/sdk"
@@ -28,55 +36,39 @@ export const summary = schemaTask({
   maxDuration: "30s",
   retry: { maxAttempts: 3, initialDelayMs: 1000 },
   async run({ rows, decimals }, ctx) {
-    ctx.logger.info("Summarizing report", { count: rows.length })
+    ctx.logger.info("正在汇总报表", { count: rows.length })
     const mean = rows.reduce((sum, row) => sum + row, 0) / rows.length
     return { count: rows.length, mean: mean.toFixed(decimals) }
   },
 })
 ```
 
-保存文件后查看新运行。尝试将 `trigger.ts` 的输入改为 `rows: []`，在控制台确认出现 `SCHEMA_VALIDATION_ERROR`，然后还原输入。关闭本地会话后，可以执行 `npm run typecheck` 和 `npm run demo` 做一次性检查。
+先在本地运行 `npm run dev` 验证输入输出（也可以运行 `npm run tour` 在本机观察并发、重试、取消和审批的完整表现），确认无误后执行 `npm run deploy` 一键发到你的 Cloudflare 账号。
 
-## 核对现有任务行为
+## 3. 迁移网站调用方代码
 
-| 原有行为 | FlareTask 实现及核查要点 |
-| --- | --- |
-| 注册任务 | 从配置的目录导出 `task`、`schemaTask` 或 `workflow`，使用字面量 ID，执行 `npm run scan` 确认能发现任务 |
-| 服务端提交 | 调用 `tasks.trigger<typeof summary>("report.summary", input, options)`，把返回的 `runId` 与业务记录一起保存 |
-| 批量提交 | 分组并限制同时提交的数量，每项使用独立幂等键。保存每个已接收的运行 ID，便于处理部分失败 |
-| 等待子任务 | 在[工作流](./workflows)中用 `await ctx.run(child, input)` 释放并发名额。普通任务的 `triggerAndWait` 会占用执行名额，可能阻塞同一单并发队列中的子任务 |
-| 等待定时器或审批 | 使用工作流的 `ctx.sleep`、`ctx.waitForEvent` 和 `ctx.waitForApproval`。在步骤之外依次等待，审批时传入原始等待键 |
-| 按客户限制并发 | 设置并发上限，并在提交时显式传入 `concurrencyKey`。[队列限制](./queues)按调度分片生效 |
-| 定时计划 | [定义定时任务](./schedules)并指定目标时区。把版本设为默认后核对下次触发时间 |
-| 失败处理 | `maxAttempts` 包含首次尝试。核对超时、退避和取消行为是否符合原策略 |
-| 查询进度 | 使用[运行详情](./runs)、`runs.wait` 或[控制台](./dashboard)。在应用层明确映射状态值 |
-
-运行 `npm run tour` 可以观察批量提交、重试、取消和审批流程。引导中会手动调用日报任务，实际的定时计划需要单独验证。
-
-## 迁移调用方
-
-将任务发布到测试环境，使用对应的地址和密钥[配置服务端 SDK](./trigger)。如果使用入门项目发布，请把 `.flaretask/release.json` 中的版本编号设为 `TASK_PLATFORM_RELEASE_ID`。项目密钥只保存在服务端。
+在业务后端安装 `@flaretask/sdk`（兼容 Node.js 20、22、24），配置 `npm run env` 输出的 `TASK_PLATFORM_API_URL` 与 `TASK_PLATFORM_API_KEY`，把触发处的导入换成 `@flaretask/sdk` 即可：
 
 ```ts
 import { tasks } from "@flaretask/sdk"
 import type { summary } from "./workers/report"
 
-export async function submitReport(id: string, revision: number, rows: number[]) {
+export async function submitReport(reportId: string, revision: number, rows: number[]) {
   const run = await tasks.trigger<typeof summary>(
     "report.summary",
     { rows },
-    { idempotencyKey: "report:" + id + ":" + revision, idempotencyKeyTTL: "24h" },
+    {
+      idempotencyKey: `report:${reportId}:v${revision}`,
+      idempotencyKeyTTL: "24h",
+    },
   )
   return run.runId
 }
 ```
 
-输入发生变化时，使用新的修订号。两个系统独立记录幂等键和运行 ID。涉及写入时，还要在目标系统中使用两个实现共享的业务 ID 保证唯一性。
+## 4. 平稳上线切换四步清单
 
-## 切换与回退
-
-1. 比对合法输入、非法输入和重复提交的结果，测试一次主动失败和一次取消。核对已发生的外部操作。
-2. 为目标执行池配置[运行时密钥](./secrets)。在隔离环境检查发布版本、队列上限和权限。
-3. 先把少量新请求转给 FlareTask。记录每个请求由哪个系统负责。已有任务和审批继续在原系统完成。
-4. 先停用原有定时计划，再启用新计划。确认下次执行时间，检查切换期间是否遗漏任务。
-5. 需要回退时，把新请求切回原系统。再次提交前先核对未完成的工作。[版本回滚](./deployment)只影响新任务，无法撤销外部写入。
+1. **提前配齐运行时密钥**：在 `npm run dashboard` 的 **Secrets** 页面（或通过 `npx flaretask secrets sync --env-file .env.tasks --pools cloudflare`）把任务需要的第三方 API Key 和数据库连接串同步好。
+2. **把长时休眠改为 `workflow()`**：如果原任务里有跨小时睡眠或多级子任务等待，将 `task({ ... })` 改为 [`workflow({ ... })`](./workflows)，把 `wait.for` / `triggerAndWait` 换成 `ctx.sleep` / `ctx.run`，省掉休眠期的容器占用。
+3. **新老请求平滑交接**：让已经在 Trigger.dev 队列中的存量在途任务在原平台自然跑完，只把网站新产生的请求切往 FlareTask。
+4. **单次切换定时任务（Cron）**：先停用 Trigger.dev 上的旧定时开关，再部署启用 FlareTask 上的 `schedules.task`，并在 `npm run dashboard` 的 **Schedules** 页面确认下一次自动触发时间。

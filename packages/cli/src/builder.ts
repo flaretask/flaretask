@@ -6,21 +6,28 @@ import path from "node:path";
 import * as esbuild from "esbuild";
 import {
   createReleaseId,
+  TaskManifestEntrySchema,
+  type BundleRef,
   type MachinePreset,
   type ReleaseManifest,
+  type RetryPolicy,
   type RuntimeProfile,
   type ScheduleManifestEntry,
+  type TargetArch,
   type TaskManifestEntry,
 } from "@flaretask/protocol";
-import { packDirectoryToArchive } from "@flaretask/protocol/archive";
-import { loadProjectConfig } from "./config-loader.js";
-import { scanProjectTasks, type ScanResult } from "./scanner.js";
+import { extractArchiveToDirectory, packDirectoryToArchive } from "@flaretask/protocol/archive";
+import type { TaskExplicitOverrides, TaskRetryDefaults } from "@flaretask/sdk";
+import { findConfigFile, loadProjectConfig } from "./config-loader.js";
+import { computeCodeHashForFiles, scanProjectTasks, type ScanResult } from "./scanner.js";
 
 /**
  * Default platform base runtime image digest (immutable sha256; NEVER :latest).
  */
 export const DEFAULT_RUNTIME_IMAGE_DIGEST =
   "sha256:" + crypto.createHash("sha256").update("platform/node22-slim@v0.2.0").digest("hex");
+
+export type LinuxTarballFetcher = (pkgName: string, versionSpec: string) => Buffer | null;
 
 export interface BuildProjectOptions {
   projectRoot: string;
@@ -32,6 +39,13 @@ export interface BuildProjectOptions {
   runtimeProfile?: RuntimeProfile;
   external?: string[];
   includeFiles?: string[];
+  excludeEntry?: string;
+  /** Enforce Linux native optionalDependencies check and strip darwin/win32 native binaries for remote cloud deploys. */
+  targetPlatform?: "host" | "linux";
+  /** Automatically fetch missing Linux native optionalDependencies into `.flaretask/cache/linux-deps` on macOS/Windows. */
+  autoFetchLinuxExternals?: boolean;
+  /** Optional custom tarball fetcher for deterministic offline cross-OS tests. */
+  linuxTarballFetcher?: LinuxTarballFetcher;
   outDir?: string;
 }
 
@@ -43,80 +57,262 @@ export interface BuildArtifactOutput {
   codeArchiveBuffer: Buffer;
   depsArchivePath: string;
   depsArchiveBuffer: Buffer;
+  depsArchivesByArch?: Partial<Record<TargetArch, Buffer>>;
   entryBundlePath: string;
+  warnings: string[];
 }
 
 /**
- * Finds an installed npm package directory by walking up `node_modules` from `startDir`.
+ * Finds an installed npm package directory by walking up `node_modules` from each directory
+ * in `searchStartDirs` (crucial for pnpm's non-hoisted `.pnpm/<pkg>@ver/node_modules/<dep>` layout!).
  */
-function resolvePackageDir(pkgName: string, startDir: string): string | null {
-  let current = path.resolve(startDir);
-  while (true) {
-    const candidate = path.join(current, "node_modules", ...pkgName.split("/"));
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-      return fs.realpathSync(candidate);
+function resolvePackageDir(pkgName: string, searchStartDirs: string[]): string | null {
+  for (const startDir of searchStartDirs) {
+    let current = path.resolve(startDir);
+    while (true) {
+      const candidate = path.join(current, "node_modules", ...pkgName.split("/"));
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return fs.realpathSync(candidate);
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
     }
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
   }
+  return null;
+}
+
+function matchesConstraint(list: string[] | undefined, value: string): boolean {
+  if (!Array.isArray(list) || list.length === 0) return true;
+  const blocked = list.filter((item) => item.startsWith("!")).map((item) => item.slice(1));
+  if (blocked.includes(value)) return false;
+  const allowed = list.filter((item) => !item.startsWith("!"));
+  return allowed.length === 0 || allowed.includes(value);
+}
+
+function looksLikeLinuxX64Optional(name: string): boolean {
+  return /(?:^|[-@/])linux(?:[-/]|$)/i.test(name) &&
+    /(?:x64|amd64)/i.test(name) &&
+    !/musl/i.test(name);
+}
+
+function looksLikeLinuxArm64Optional(name: string): boolean {
+  return /(?:^|[-@/])linux(?:[-/]|$)/i.test(name) &&
+    /arm64/i.test(name) &&
+    !/musl/i.test(name);
+}
+
+interface MissingLinuxRequirement {
+  parent: string;
+  linuxCandidates: string[];
+  candidateSpecs: Record<string, string>;
+}
+
+interface StageDepsResult {
+  staged: string[];
+  missingLinuxPackages: MissingLinuxRequirement[];
+  missingRequiredPackages: Array<{ parent: string; missing: string }>;
 }
 
 /**
  * Copies declared external packages (e.g. `sharp` and its prebuilt `@img/sharp-*` deps)
  * plus their transitive runtime dependencies into `depsStageDir/node_modules`.
+ * Resolves transitive dependencies relative to each parent package's `realpath` first so
+ * pnpm virtual-store dependencies are never lost.
  */
 function stageExternalPackages(
   projectRoot: string,
   externalPackages: string[],
-  depsStageDir: string
-): string[] {
+  depsStageDir: string,
+  filter?: { targetOs: "linux"; targetCpu: "x64" | "arm64" },
+  extraSearchRoots: string[] = []
+): StageDepsResult {
   const staged: string[] = [];
-  if (externalPackages.length === 0) return staged;
+  const missingLinuxPackages: MissingLinuxRequirement[] = [];
+  const missingRequiredPackages: Array<{ parent: string; missing: string }> = [];
+  if (externalPackages.length === 0) {
+    return { staged, missingLinuxPackages, missingRequiredPackages };
+  }
 
   const targetNodeModules = path.join(depsStageDir, "node_modules");
   fs.mkdirSync(targetNodeModules, { recursive: true });
 
   const visited = new Set<string>();
-  const queue = [...externalPackages];
+  const queue: Array<{ pkgName: string; fromDir: string; required: boolean; parent: string }> =
+    externalPackages.map((pkgName) => ({
+      pkgName,
+      fromDir: projectRoot,
+      required: true,
+      parent: "task.config",
+    }));
 
   while (queue.length > 0) {
-    const pkgName = queue.shift()!;
-    if (visited.has(pkgName)) continue;
-    visited.add(pkgName);
+    const item = queue.shift()!;
+    if (visited.has(item.pkgName)) continue;
 
-    const srcDir = resolvePackageDir(pkgName, projectRoot);
-    if (!srcDir) continue;
+    const srcDir = resolvePackageDir(item.pkgName, [item.fromDir, projectRoot, ...extraSearchRoots]);
+    if (!srcDir) {
+      if (item.required && item.parent !== "task.config") {
+        missingRequiredPackages.push({ parent: item.parent, missing: item.pkgName });
+      }
+      continue;
+    }
+    visited.add(item.pkgName);
 
-    const destDir = path.join(targetNodeModules, ...pkgName.split("/"));
+    const pkgJsonPath = path.join(srcDir, "package.json");
+    let pkgJson: {
+      os?: string[];
+      cpu?: string[];
+      dependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+    } | null = null;
+    if (fs.existsSync(pkgJsonPath)) {
+      try {
+        pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      } catch {
+        pkgJson = null;
+      }
+    }
+
+    if (pkgJson && filter) {
+      if (!matchesConstraint(pkgJson.os, filter.targetOs) || !matchesConstraint(pkgJson.cpu, filter.targetCpu)) {
+        continue;
+      }
+    }
+
+    const destDir = path.join(targetNodeModules, ...item.pkgName.split("/"));
     fs.mkdirSync(path.dirname(destDir), { recursive: true });
     fs.cpSync(srcDir, destDir, {
       recursive: true,
       dereference: true,
-      filter: (src) => path.basename(src) !== ".git",
+      filter: (src) => {
+        const base = path.basename(src);
+        if (base === ".git" || base === "node_modules") return false;
+        // Strip host-only macOS/Windows dynamic libraries when targeting Linux containers
+        if (filter?.targetOs === "linux" && /\.(?:dylib|dll|pdb)$/i.test(base)) return false;
+        return true;
+      },
     });
-    staged.push(pkgName);
+    staged.push(item.pkgName);
 
-    const pkgJsonPath = path.join(srcDir, "package.json");
-    if (fs.existsSync(pkgJsonPath)) {
-      try {
-        const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
-          dependencies?: Record<string, string>;
-          optionalDependencies?: Record<string, string>;
-        };
-        for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
-          if (!visited.has(depName)) queue.push(depName);
+    if (pkgJson) {
+      for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
+        if (!visited.has(depName)) {
+          queue.push({ pkgName: depName, fromDir: srcDir, required: true, parent: item.pkgName });
         }
-        for (const optName of Object.keys(pkgJson.optionalDependencies ?? {})) {
-          if (!visited.has(optName)) queue.push(optName);
+      }
+      const optMap = pkgJson.optionalDependencies ?? {};
+      const optNames = Object.keys(optMap);
+      const linuxX64Candidates = optNames.filter(looksLikeLinuxX64Optional);
+      if (linuxX64Candidates.length > 0) {
+        const searchRoots = [srcDir, projectRoot, ...extraSearchRoots];
+        const hasAnyLinuxX64 = linuxX64Candidates.some((cand) => resolvePackageDir(cand, searchRoots) !== null);
+        if (!hasAnyLinuxX64) {
+          const candidateSpecs: Record<string, string> = {};
+          for (const cand of optNames.filter((n) => looksLikeLinuxX64Optional(n) || looksLikeLinuxArm64Optional(n))) {
+            candidateSpecs[cand] = optMap[cand] ?? "latest";
+          }
+          missingLinuxPackages.push({
+            parent: item.pkgName,
+            linuxCandidates: linuxX64Candidates,
+            candidateSpecs,
+          });
         }
-      } catch {
-        // Ignore malformed package.json
+      }
+      for (const optName of optNames) {
+        if (!visited.has(optName)) {
+          queue.push({ pkgName: optName, fromDir: srcDir, required: false, parent: item.pkgName });
+        }
       }
     }
   }
 
-  return staged.sort();
+  return { staged: staged.sort(), missingLinuxPackages, missingRequiredPackages };
+}
+
+function defaultNpmPackFetcher(pkgName: string, versionSpec: string): Buffer | null {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tp-linux-pack-"));
+  try {
+    const npmExec = process.env.npm_execpath;
+    const direct = Boolean(npmExec && /npm-cli\.js$/i.test(npmExec) && fs.existsSync(npmExec));
+    const cmd = direct ? process.execPath : process.platform === "win32" ? "npm.cmd" : "npm";
+    const args = [
+      ...(direct ? [npmExec!] : []),
+      "pack",
+      `${pkgName}@${versionSpec}`,
+      "--ignore-scripts",
+      "--silent",
+    ];
+    const out = execFileSync(cmd, args, {
+      cwd: tmp,
+      encoding: "utf8",
+      timeout: 20_000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const filename = out.split(/\r?\n/).pop()?.trim();
+    if (!filename) return null;
+    const archiveFile = path.join(tmp, filename);
+    return fs.existsSync(archiveFile) ? fs.readFileSync(archiveFile) : null;
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Populates an isolated `.flaretask/cache/linux-deps/node_modules/` directory with
+ * prebuilt Linux `optionalDependencies` tarballs so macOS/Windows developers can deploy
+ * native packages like `sharp` to Linux containers without Docker and without mutating
+ * their local `node_modules`.
+ */
+function ensureLinuxOptionalPackagesCached(
+  projectRoot: string,
+  missing: MissingLinuxRequirement[],
+  fetcher: LinuxTarballFetcher
+): string {
+  const cacheRoot = path.join(projectRoot, ".flaretask", "cache", "linux-deps");
+  const nmRoot = path.join(cacheRoot, "node_modules");
+  fs.mkdirSync(nmRoot, { recursive: true });
+
+  for (const req of missing) {
+    for (const [cand, spec] of Object.entries(req.candidateSpecs)) {
+      const targetPkgDir = path.join(nmRoot, ...cand.split("/"));
+      if (fs.existsSync(path.join(targetPkgDir, "package.json"))) continue;
+
+      const tgz = fetcher(cand, spec);
+      if (!tgz) continue;
+
+      const extractTmp = fs.mkdtempSync(path.join(os.tmpdir(), "tp-tgz-ext-"));
+      try {
+        extractArchiveToDirectory(tgz, extractTmp);
+        // npm pack archives place package contents under `package/`
+        const unpackedRoot = fs.existsSync(path.join(extractTmp, "package", "package.json"))
+          ? path.join(extractTmp, "package")
+          : extractTmp;
+        fs.mkdirSync(path.dirname(targetPkgDir), { recursive: true });
+        fs.rmSync(targetPkgDir, { recursive: true, force: true });
+        fs.cpSync(unpackedRoot, targetPkgDir, { recursive: true });
+      } finally {
+        fs.rmSync(extractTmp, { recursive: true, force: true });
+      }
+    }
+  }
+
+  return cacheRoot;
+}
+
+function enclosingNodeModulesPackage(filePath: string): string | null {
+  const posix = filePath.split(path.sep).join("/");
+  const idx = posix.lastIndexOf("/node_modules/");
+  if (idx === -1) return null;
+  const rest = posix.slice(idx + "/node_modules/".length);
+  const parts = rest.split("/");
+  if (parts[0]?.startsWith("@") && parts.length >= 2) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0] || null;
 }
 
 interface ExtractedTaskMeta {
@@ -132,8 +328,30 @@ interface ExtractedTaskMeta {
   leaseDurationSec: number;
   requiredCaps: string[];
   concurrencyLimit?: number;
+  hasConcurrencyKey?: boolean;
   retry: TaskManifestEntry["retry"];
+  explicit?: TaskExplicitOverrides;
   schedule: { cron: string; timezone: string } | null;
+}
+
+function mergeRetryPolicy(
+  base: RetryPolicy,
+  override?: TaskRetryDefaults
+): RetryPolicy {
+  const initialDelayMs = override?.initialDelayMs ?? override?.minTimeoutInMs ?? base.initialDelayMs;
+  const maxDelayMs = Math.max(
+    initialDelayMs,
+    override?.maxDelayMs ?? override?.maxTimeoutInMs ?? base.maxDelayMs
+  );
+  return TaskManifestEntrySchema.shape.retry.parse({
+    maxAttempts: override?.maxAttempts ?? base.maxAttempts,
+    backoff: override?.backoff ?? base.backoff,
+    factor: override?.factor ?? base.factor,
+    initialDelayMs,
+    maxDelayMs,
+    randomize: override?.randomize ?? base.randomize,
+    disconnectGraceSec: override?.disconnectGraceSec ?? base.disconnectGraceSec,
+  });
 }
 
 /**
@@ -217,10 +435,10 @@ function smokeVerifyBundle(
  * Real Two-Layer Project Builder (`task-cli build`):
  * 1. Loads `task.config.*` (dirs, build.external, build.includeFiles, defaults)
  * 2. Scans configured task directories (skipping `*.test.ts`), checks forbidden Next.js imports
- * 3. Bundles with `esbuild` (keeping declared `external` packages like `sharp` outside the code bundle)
- * 4. Stages external packages + transitive deps into `depsBundle/node_modules`
+ * 3. Bundles with `esbuild` (`metafile: true`), auto-externalizing native `.node` addon packages if encountered
+ * 4. Stages external packages + pnpm/monorepo transitive deps into `depsBundle/node_modules` (fetching missing Linux prebuilts on Mac/Windows)
  * 5. Runs isolated smoke-load verification against `entry.mjs` + `depsBundle/node_modules`
- * 6. Packs deterministic content-addressed `codeBundle` and `depsBundle` archives for R2
+ * 6. Packs deterministic POSIX `.tar.gz` content-addressed `codeBundle` and `depsBundle` archives for R2
  */
 export async function buildProjectRelease(
   options: BuildProjectOptions
@@ -240,6 +458,7 @@ export async function buildProjectRelease(
     projectRoot,
     dirs,
     includeFiles,
+    excludeEntry: options.excludeEntry,
   });
 
   if (scan.duplicateTaskIds.length > 0) {
@@ -249,7 +468,7 @@ export async function buildProjectRelease(
     const details = scan.diagnostics.map((d) => `${d.file}: ${d.specifier}`).join("; ");
     throw new Error(`Forbidden Next.js request-bound imports detected: ${details}`);
   }
-  if (scan.taskFiles.length === 0 || scan.allTaskIds.length === 0) {
+  if (scan.taskFiles.length === 0) {
     throw new Error(`No tasks discovered under ${scan.workersDirs.join(", ")}`);
   }
 
@@ -262,10 +481,10 @@ export async function buildProjectRelease(
   fs.mkdirSync(codeStageDir, { recursive: true });
   fs.mkdirSync(depsStageDir, { recursive: true });
 
-  // 1. Generate synthetic registry entry importing only files that declare tasks (or all files in dirs)
+  // 1. Import ALL discovered non-test files in configured task dirs so tasks defined via
+  // helper functions, constants, or re-exports are never dropped by regex pre-filtering!
   const syntheticEntryPath = path.join(buildRoot, "_registry_entry.ts");
-  const filesToImport = scan.taskFiles.filter((tf) => tf.taskIds.length > 0);
-  const effectiveFiles = filesToImport.length > 0 ? filesToImport : scan.taskFiles;
+  const effectiveFiles = scan.taskFiles;
 
   const importLines = effectiveFiles.map((tf, idx) => {
     const absWorker = path.resolve(projectRoot, tf.relativePath).split(path.sep).join("/");
@@ -279,6 +498,9 @@ export const __tasks = new Map();
 for (const mod of __modules) {
   for (const [exportName, val] of Object.entries(mod)) {
     if (val && typeof val === "object" && val.__kind === "task_platform_task" && typeof val.id === "string") {
+      if (__tasks.has(val.id)) {
+        throw new Error("Duplicate task IDs found: " + val.id);
+      }
       __tasks.set(val.id, { ...val, __exportName: exportName });
     }
   }
@@ -300,31 +522,98 @@ export function listTaskMetadata() {
     leaseDurationSec: t.leaseDurationSec,
     requiredCaps: t.requiredCaps ?? [],
     concurrencyLimit: t.concurrency?.limit,
+    hasConcurrencyKey: typeof t.concurrency?.key === "function",
     retry: t.retry,
+    explicit: t.__explicit ?? undefined,
     schedule: t.schedule ?? null,
   }));
 }
 `;
   fs.writeFileSync(syntheticEntryPath, syntheticSource, "utf8");
 
-  // 2. Bundle with esbuild using project's tsconfig.json and declared `external` packages
+  // 2. Bundle with esbuild (`metafile: true`), automatically externalizing packages that load `.node` addons
   const tsconfigPath = path.join(projectRoot, "tsconfig.json");
   const entryBundlePath = path.join(codeStageDir, "entry.mjs");
+  const warnings: string[] = [];
+  const autoExternalized = new Set<string>();
 
-  await esbuild.build({
-    entryPoints: [syntheticEntryPath],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node22",
-    outfile: entryBundlePath,
-    external: externalPackages,
-    tsconfig: fs.existsSync(tsconfigPath) ? tsconfigPath : undefined,
-    sourcemap: "inline",
-    banner: {
-      js: `import { createRequire as __tpCreateRequire } from "node:module"; const require = __tpCreateRequire(import.meta.url);`,
-    },
-  });
+  const runEsbuild = (externals: string[]) =>
+    esbuild.build({
+      entryPoints: [syntheticEntryPath],
+      bundle: true,
+      metafile: true,
+      format: "esm",
+      platform: "node",
+      target: "node22",
+      outfile: entryBundlePath,
+      external: externals,
+      tsconfig: fs.existsSync(tsconfigPath) ? tsconfigPath : undefined,
+      sourcemap: "inline",
+      banner: {
+        js: `import { createRequire as __tpCreateRequire } from "node:module"; const require = __tpCreateRequire(import.meta.url);`,
+      },
+      plugins: [
+        {
+          name: "flaretask-native-addon-detector",
+          setup(b) {
+            b.onResolve({ filter: /\.node$/ }, (args) => {
+              const owner = enclosingNodeModulesPackage(args.resolveDir || args.importer);
+              if (owner && !externals.includes(owner)) {
+                autoExternalized.add(owner);
+              }
+              return { path: args.path, external: true };
+            });
+          },
+        },
+      ],
+    });
+
+  let buildResult = await runEsbuild(externalPackages);
+  if (autoExternalized.size > 0) {
+    for (const pkg of autoExternalized) {
+      externalPackages.push(pkg);
+      warnings.push(`Automatically externalized native addon package "${pkg}" into depsBundle.`);
+    }
+    buildResult = await runEsbuild(externalPackages);
+  }
+
+  // Reconcile ground-truth esbuild module graph into scan.trackedSourceFiles & taskContentHash
+  // so edits in monorepo packages (`@repo/db`), JSON files, or tsconfig baseUrl/extends NEVER skip deploys!
+  if (buildResult.metafile) {
+    const resolvedBuildRoot = path.resolve(buildRoot);
+    const allTrackedAbs = new Set<string>(
+      scan.trackedSourceFiles.map((rel) => path.resolve(projectRoot, rel))
+    );
+    const cfgFile = findConfigFile(projectRoot);
+    if (cfgFile) allTrackedAbs.add(cfgFile);
+    for (const extra of includeFiles) {
+      const absExtra = path.resolve(projectRoot, extra);
+      if (fs.existsSync(absExtra) && fs.statSync(absExtra).isFile()) allTrackedAbs.add(absExtra);
+    }
+
+    for (const inputKey of Object.keys(buildResult.metafile.inputs)) {
+      const cleanedKey = inputKey.replace(/^[a-z]+:/i, "");
+      const absInput = path.resolve(process.cwd(), cleanedKey);
+      if (absInput.startsWith(resolvedBuildRoot)) continue;
+      const posixInput = absInput.split(path.sep).join("/");
+      if (posixInput.includes("/node_modules/") || posixInput.includes("/packages/sdk/dist/") || posixInput.includes("/packages/protocol/dist/")) {
+        continue;
+      }
+      if (fs.existsSync(absInput) && fs.statSync(absInput).isFile()) {
+        allTrackedAbs.add(absInput);
+      }
+    }
+
+    const updated = computeCodeHashForFiles(projectRoot, allTrackedAbs);
+    if (updated.codeHash !== scan.codeHash) {
+      scan.trackedSourceFiles = updated.trackedSourceFiles;
+      scan.codeHash = updated.codeHash;
+      scan.taskContentHash = crypto
+        .createHash("sha256")
+        .update(`v2:${scan.depsHash}:${scan.codeHash}`)
+        .digest("hex");
+    }
+  }
 
   // Copy explicit runtime assets (templates, fonts, etc.) into codeStageDir
   for (const relAsset of includeFiles) {
@@ -336,8 +625,46 @@ export function listTaskMetadata() {
     }
   }
 
-  // 3. Stage real external packages (e.g. `sharp` + native deps) into `depsStageDir/node_modules`
-  const stagedExternals = stageExternalPackages(projectRoot, externalPackages, depsStageDir);
+  // 3. Stage real external packages (including pnpm virtual-store transitive deps & cross-OS Linux prebuilts)
+  const extraLinuxRoots: string[] = [];
+  let hostStage = stageExternalPackages(projectRoot, externalPackages, depsStageDir);
+  if (hostStage.missingRequiredPackages.length > 0) {
+    const firstMissing = hostStage.missingRequiredPackages[0]!;
+    throw new Error(
+      `External package "${firstMissing.parent}" requires transitive dependency "${firstMissing.missing}", which could not be resolved from node_modules.`
+    );
+  }
+
+  const shouldAutoFetchLinux =
+    options.targetPlatform === "linux" &&
+    hostStage.missingLinuxPackages.length > 0 &&
+    (options.autoFetchLinuxExternals ??
+      (Boolean(options.linuxTarballFetcher) ||
+        (!process.env.VITEST && process.env.FLARETASK_OFFLINE_BUILD !== "1")));
+
+  if (shouldAutoFetchLinux) {
+    const cacheRoot = ensureLinuxOptionalPackagesCached(
+      projectRoot,
+      hostStage.missingLinuxPackages,
+      options.linuxTarballFetcher ?? defaultNpmPackFetcher
+    );
+    extraLinuxRoots.push(cacheRoot);
+    fs.rmSync(depsStageDir, { recursive: true, force: true });
+    fs.mkdirSync(depsStageDir, { recursive: true });
+    hostStage = stageExternalPackages(projectRoot, externalPackages, depsStageDir, undefined, extraLinuxRoots);
+  }
+
+  for (const missing of hostStage.missingLinuxPackages) {
+    const msg =
+      `External package "${missing.parent}" requires Linux native binaries (${missing.linuxCandidates.join(", ")}) ` +
+      `for Linux containers, which are not installed locally on ${process.platform}. ` +
+      `Install with: npm install --no-save --os=linux --cpu=x64 ${missing.linuxCandidates[0]}`;
+    if (options.targetPlatform === "linux") {
+      throw new Error(msg);
+    }
+    warnings.push(msg);
+  }
+  const stagedExternals = hostStage.staged;
   fs.writeFileSync(
     path.join(depsStageDir, "deps-meta.json"),
     JSON.stringify({
@@ -353,25 +680,32 @@ export function listTaskMetadata() {
     stagedExternals.length > 0 ? path.join(depsStageDir, "node_modules") : null;
   const metas = smokeVerifyBundle(entryBundlePath, depsNodeModulesDir);
   if (metas.length === 0) {
-    throw new Error("Smoke verification failed: built bundle exported zero tasks");
+    throw new Error(`No tasks discovered under ${scan.workersDirs.join(", ")}`);
   }
+  // Keep scan.allTaskIds aligned with runtime smoke discovery (covers helper-wrapped tasks too!)
+  scan.allTaskIds = [...new Set([...scan.allTaskIds, ...metas.map((m) => m.id)])].sort();
 
-  const tasks: TaskManifestEntry[] = metas.map((m) => ({
-    id: m.id,
-    ...(m.workflow && { workflow: true }),
-    entrypoint: "entry.mjs",
-    exportName: m.exportName,
-    runtime: m.runtime ?? config.runtime,
-    machine: m.machine ?? config.machine,
-    pool: m.pool ?? config.pool,
-    queueName: m.queueName,
-    queueConcurrencyLimit: m.queueConcurrencyLimit,
-    timeoutSec: m.timeoutSec,
-    leaseDurationSec: m.leaseDurationSec,
-    requiredCaps: m.requiredCaps,
-    concurrencyLimit: m.concurrencyLimit,
-    retry: m.retry,
-  }));
+  const tasks: TaskManifestEntry[] = metas.map((m) => {
+    const exp = m.explicit;
+    return {
+      id: m.id,
+      ...(m.workflow && { workflow: true }),
+      entrypoint: "entry.mjs",
+      exportName: m.exportName,
+      runtime: exp ? (exp.runtime ?? config.runtime) : (m.runtime ?? config.runtime),
+      machine: exp ? (exp.machine ?? config.machine) : (m.machine ?? config.machine),
+      pool: exp ? (exp.pool ?? config.pool) : (m.pool ?? config.pool),
+      queueName: m.queueName,
+      queueConcurrencyLimit: m.queueConcurrencyLimit,
+      timeoutSec: exp
+        ? (exp.timeoutSec ?? TaskManifestEntrySchema.shape.timeoutSec.parse(config.maxDurationSec))
+        : m.timeoutSec,
+      leaseDurationSec: m.leaseDurationSec,
+      requiredCaps: m.requiredCaps,
+      concurrencyLimit: m.concurrencyLimit,
+      retry: exp ? mergeRetryPolicy(config.retries.default, exp.retry) : m.retry,
+    };
+  });
 
   const schedules: ScheduleManifestEntry[] = metas
     .filter((m) => m.schedule !== null)
@@ -383,14 +717,58 @@ export function listTaskMetadata() {
       enabled: true,
     }));
 
-  // 5. Pack deterministic `codeBundle` and `depsBundle` archives
+  // 5. Pack deterministic POSIX `.tar.gz` `codeBundle` and architecture-aware `depsBundle` archives
   const codeArchive = packDirectoryToArchive(codeStageDir);
-  const depsArchive = packDirectoryToArchive(depsStageDir);
+  let depsAmd64 = packDirectoryToArchive(depsStageDir);
+  let depsArm64 = depsAmd64;
+  const depsArchivesByArch: Partial<Record<TargetArch, Buffer>> = {};
+
+  if (options.targetPlatform === "linux" && externalPackages.length > 0) {
+    const amd64Dir = path.join(buildRoot, "deps-stage-linux-amd64");
+    const arm64Dir = path.join(buildRoot, "deps-stage-linux-arm64");
+    fs.mkdirSync(amd64Dir, { recursive: true });
+    fs.mkdirSync(arm64Dir, { recursive: true });
+    const sAmd64 = stageExternalPackages(
+      projectRoot,
+      externalPackages,
+      amd64Dir,
+      { targetOs: "linux", targetCpu: "x64" },
+      extraLinuxRoots
+    );
+    const sArm64 = stageExternalPackages(
+      projectRoot,
+      externalPackages,
+      arm64Dir,
+      { targetOs: "linux", targetCpu: "arm64" },
+      extraLinuxRoots
+    );
+    fs.writeFileSync(
+      path.join(amd64Dir, "deps-meta.json"),
+      JSON.stringify({ depsHash: scan.depsHash, nodeMajor: process.versions.node.split(".")[0], arch: "linux/amd64", externalPackages: sAmd64.staged }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(arm64Dir, "deps-meta.json"),
+      JSON.stringify({ depsHash: scan.depsHash, nodeMajor: process.versions.node.split(".")[0], arch: "linux/arm64", externalPackages: sArm64.staged }),
+      "utf8"
+    );
+    depsAmd64 = packDirectoryToArchive(amd64Dir);
+    depsArm64 = packDirectoryToArchive(arm64Dir);
+  }
+  depsArchivesByArch["linux/amd64"] = depsAmd64.buffer;
+  depsArchivesByArch["linux/arm64"] = depsArm64.buffer;
 
   const codeArchivePath = path.join(buildRoot, `code-${codeArchive.sha256.slice(0, 12)}.tar.gz`);
-  const depsArchivePath = path.join(buildRoot, `deps-${depsArchive.sha256.slice(0, 12)}.tar.gz`);
+  const depsArchivePath = path.join(buildRoot, `deps-${depsAmd64.sha256.slice(0, 12)}.tar.gz`);
   fs.writeFileSync(codeArchivePath, codeArchive.buffer);
-  fs.writeFileSync(depsArchivePath, depsArchive.buffer);
+  fs.writeFileSync(depsArchivePath, depsAmd64.buffer);
+
+  const makeDepRef = (arch: "amd64" | "arm64", archive: { sha256: string; sizeBytes: number }): BundleRef => ({
+    sha256: archive.sha256,
+    r2Key: `tenants/artifacts/deps/${arch}/${archive.sha256}.tar.gz`,
+    sizeBytes: archive.sizeBytes,
+    format: "tar.gz",
+  });
 
   const runtimeProfile = options.runtimeProfile ?? tasks[0]?.runtime ?? config.runtime;
   const manifest: ReleaseManifest = {
@@ -401,7 +779,9 @@ export function listTaskMetadata() {
     commitSha: options.commitSha,
     taskContentHash: scan.taskContentHash,
     runtimeProfile,
-    runtimeImageDigest: DEFAULT_RUNTIME_IMAGE_DIGEST,
+    runtimeImageDigest: runtimeProfile === "node24-slim"
+      ? "sha256:" + crypto.createHash("sha256").update("cloudflare/debian-trixie").digest("hex")
+      : DEFAULT_RUNTIME_IMAGE_DIGEST,
     codeBundle: {
       sha256: codeArchive.sha256,
       r2Key: `tenants/artifacts/code/${codeArchive.sha256}.tar.gz`,
@@ -409,18 +789,8 @@ export function listTaskMetadata() {
       format: "tar.gz",
     },
     depsBundles: {
-      "linux/amd64": {
-        sha256: depsArchive.sha256,
-        r2Key: `tenants/artifacts/deps/amd64/${depsArchive.sha256}.tar.gz`,
-        sizeBytes: depsArchive.sizeBytes,
-        format: "tar.gz",
-      },
-      "linux/arm64": {
-        sha256: depsArchive.sha256,
-        r2Key: `tenants/artifacts/deps/arm64/${depsArchive.sha256}.tar.gz`,
-        sizeBytes: depsArchive.sizeBytes,
-        format: "tar.gz",
-      },
+      "linux/amd64": makeDepRef("amd64", depsAmd64),
+      "linux/arm64": makeDepRef("arm64", depsArm64),
     },
     tasks,
     schedules,
@@ -436,7 +806,9 @@ export function listTaskMetadata() {
     codeArchivePath,
     codeArchiveBuffer: codeArchive.buffer,
     depsArchivePath,
-    depsArchiveBuffer: depsArchive.buffer,
+    depsArchiveBuffer: depsAmd64.buffer,
+    depsArchivesByArch,
     entryBundlePath,
+    warnings,
   };
 }

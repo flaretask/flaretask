@@ -12,6 +12,15 @@ These checks used Windows, Node.js 24.16.0 and npm 11.13.0. We also ran the down
 - In a separate project we installed the published SDK, CLI and local runtime. The public SDK imports, CLI `doctor`, `build`, `dev --once` and local demo all passed. The [registry checks](testing.md#website-and-starter) cover both paths because the starter bundles its own SDK and CLI.
 - The screenshot example ran in a self-hosted agent connected to a local control plane. Chromium rendered a fixed offline page, and the downloaded PNG measured 1280 × 800. The [integration recipes](../examples/integrations/README.md) use local substitutes for external services.
 
+## Guided deployment from a fresh project
+
+On 1 January 2027 we used three disposable Cloudflare installations with the built-in Node.js 24 image. The CLI reused an existing Wrangler login on Windows. New browser authorization and multi-account selection were covered by automated tests with simulated sessions. No Docker build or registry push was required.
+
+- The first cloud check stopped before activation. Retrying in the same folder succeeded. Deploying unchanged code reused the release, a direct report returned `2.50`, and an SDK call without a version returned `15.00`. The sample tour created no production schedules.
+- In a second fresh folder outside the checkout, the first Container start failed. A retry succeeded without reprovisioning. We added bounded retries for the verification task and a stable request key when resending its submission.
+- The third installation ran the basic template locally and deployed on the first confirmation. The check returned `42`. The report returned `2.50`. After changing the inputs and adding a total, the local and deployed results both included `6.00` and `12`. The new release became the default. All three cloud runs on this installation completed on the first attempt.
+- We verified removal of each installation's Worker, Container application, Queue, D1 database, R2 bucket and Durable Object namespaces. The deployment tests did not measure billed costs, ongoing availability or performance under sustained load.
+
 ## Disposable Cloudflare deployment
 
 We tested the CLI on 1 January 2027 in a separate production-mode installation. It used a prebuilt Node 22 image pinned by digest and one managed instance slot. No self-hosted task runner participated.

@@ -9,14 +9,22 @@ import path from "node:path"
 import { parseArgs } from "node:util"
 import { start } from "./runtime.mjs"
 import { session } from "./tour.mjs"
+import { fileURLToPath } from "node:url"
 
-const root = process.cwd()
-const dir = path.join(root, ".flaretask")
-const storage = path.join(dir, "local")
-const lock = path.join(dir, "session.lock")
-const flags = { "no-open": { type: "boolean" }, "no-watch": { type: "boolean" }, once: { type: "boolean" }, jobs: { type: "string" } }
+export { start as startLocalPlatform } from "./runtime.mjs"
+export async function runLocalCli() {
+  return main()
+}
 
-async function reserve() {
+const flags = {
+  "no-open": { type: "boolean" },
+  "no-watch": { type: "boolean" },
+  "no-trigger": { type: "boolean" },
+  once: { type: "boolean" },
+  jobs: { type: "string" },
+}
+
+async function reserve(dir, lock) {
   await mkdir(dir, { recursive: true })
   if ((await lstat(dir)).isSymbolicLink()) throw new Error("Use a project-owned .flaretask directory.")
   try { await writeFile(lock, String(process.pid), { flag: "wx" }) }
@@ -44,7 +52,7 @@ function openDashboard(url) {
   browser.unref()
 }
 
-async function runScript(name, { origin, key }) {
+async function runScript(root, name, { origin, key }) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     !/^(CLOUDFLARE_|CF_|TASK_|FLARETASK_|SUPERVISOR_|INIT_CWD$)/i.test(k)))
   Object.assign(env, {
@@ -65,6 +73,10 @@ async function runScript(name, { origin, key }) {
 }
 
 async function main() {
+  const root = process.cwd()
+  const dir = path.join(root, ".flaretask")
+  const storage = path.join(dir, "local")
+  const lock = path.join(dir, "session.lock")
   const { positionals, values } = parseArgs({ allowPositionals: true, options: flags })
   const [command = "dev"] = positionals
   const jobs = Number(values.jobs ?? "8")
@@ -75,7 +87,7 @@ async function main() {
   if (!existsSync("task.config.ts") || !existsSync("trigger.ts") || !existsSync("workers")) {
     throw new Error("Start inside the FlareTask starter directory containing workers/, task.config.ts and trigger.ts.")
   }
-  await reserve()
+  await reserve(dir, lock)
   let platform, temp, timer
   const watchers = []
   let stopping = false
@@ -85,6 +97,7 @@ async function main() {
   process.once("SIGINT", stop)
   process.once("SIGTERM", stop)
   const onceOnly = command === "demo" || values.once
+  const skipAutoTrigger = Boolean(values["no-trigger"]) && command === "dev" && !onceOnly
   try {
     if (command === "reset") {
       if (!existsSync(storage)) return console.log("Local history is already empty.")
@@ -97,14 +110,11 @@ async function main() {
     console.log("FlareTask local  /  No Cloudflare account or Docker required.")
     platform = await start(temp ?? storage)
     const { until, tour } = session(platform)
-    console.log("Ready  Worker API + Dashboard at " + platform.origin)
-    console.log("       SDK -> Worker -> Scheduler (Durable Object) -> Node executor")
-    console.log("       D1 stores releases, R2 stores bundles, Queues deliver run events.")
     let first = true
     let lastRelease
-    async function launch() {
-      console.log("Building tasks and publishing a local release...")
-      await runScript("deploy", platform)
+    async function launch(shouldTrigger = !skipAutoTrigger) {
+      console.log(shouldTrigger ? "Running your task on this computer..." : "Updating local task release...")
+      await runScript(root, "deploy", platform)
       // A local default lets users launch and rerun from the Dashboard.
       // Target the server we started, never an origin from a file or the shell.
       const release = JSON.parse(await readFile(path.join(dir, "local-release.json"), "utf8"))
@@ -120,12 +130,21 @@ async function main() {
         await promote.body?.cancel()
         lastRelease = release.releaseId
       }
-      const message = await runScript("trigger", platform)
+      if (!shouldTrigger) {
+        if (first && !onceOnly) {
+          const link = platform.origin + "/console#flaretask-local=" + encodeURIComponent(platform.key)
+          console.log("Dashboard (private local session)  " + link)
+          if (!values["no-open"] && process.stdout.isTTY && !process.env.CI) openDashboard(link)
+        }
+        first = false
+        console.log("Local release ready  " + release.releaseId + " (auto-trigger on save disabled)")
+        return
+      }
+      const message = await runScript(root, "trigger", platform)
       const line = message.split(/\r?\n/).find(s => s.startsWith("{") && s.includes('"runId"'))
       if (!line) throw new Error("trigger.ts must print a JSON object containing runId and releaseId.")
       const { runId, releaseId } = JSON.parse(line)
       if (!runId || !releaseId) throw new Error("Missing runId or releaseId from the local trigger.")
-      console.log("Release " + releaseId + "  /  Run " + runId)
       if (!onceOnly) {
         const link = platform.origin + "/console?runId=" + encodeURIComponent(runId) + "#flaretask-local=" + encodeURIComponent(platform.key)
         console.log("Dashboard (private local session)  " + link)
@@ -140,7 +159,7 @@ async function main() {
     const reload = () => {
       clearTimeout(timer)
       timer = setTimeout(() => {
-        active = active.then(() => { if (!stopping) return launch() }).catch(err => {
+        active = active.then(() => { if (!stopping) return launch(!skipAutoTrigger) }).catch(err => {
           console.error(err.message + "\nEdit the task to retry.")
         })
       }, 350)
@@ -150,7 +169,7 @@ async function main() {
       watchers.push(watch("workers", { recursive: true }, reload))
       watchers.push(watch(".", (_, file) => { if (["task.config.ts", "trigger.ts"].includes(file)) reload() }))
     }
-    active = launch()
+    active = launch(!skipAutoTrigger)
     try { await active }
     catch (error) {
       if (!watching) throw error
@@ -158,7 +177,10 @@ async function main() {
       console.error(error.message + "\nEdit the task to retry.")
     }
     if (!onceOnly) {
-      if (watching) console.log("Edit workers/report.ts or trigger.ts to run again. Ctrl+C stops this session.")
+      if (watching) {
+        console.log("Edit workers/report.ts or trigger.ts and save to run again. Ctrl+C stops this session.")
+        if (existsSync("packages/cli/dist/cloud/cloud-deploy.mjs")) console.log("After stopping, run npm run deploy to put your tasks on Cloudflare.")
+      }
       else console.log("Dashboard is live. Press Ctrl+C to stop.")
       await stopped
       await active
@@ -173,7 +195,14 @@ async function main() {
     }
   }
 }
-main().catch(error => {
-  console.error("FlareTask: " + error.message)
-  process.exitCode = 1
-})
+const isDirectInvocation = Boolean(
+  process.argv[1] &&
+  (path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) ||
+    /(?:^|[\\/])flaretask-local(?:\.m?js|\.cmd|\.ps1)?$/i.test(process.argv[1]))
+)
+if (isDirectInvocation) {
+  main().catch(error => {
+    console.error("FlareTask: " + error.message)
+    process.exitCode = 1
+  })
+}

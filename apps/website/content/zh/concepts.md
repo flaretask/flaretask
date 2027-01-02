@@ -1,87 +1,55 @@
-# 核心概念
+# 底层工作原理
 
-任务定义要做什么，一次运行代表一个执行请求。平台每实际执行一次该请求，就会产生一次尝试。
+日常写任务和部署完全不需要懂这些底层细节——`npm run dev` 和 `npm run deploy` 已经把所有脏活累活包揽了。如果你好奇「为什么本地不用装 Docker 就能跑」「Cloudflare 上那几个服务是怎么配合的」，这一篇用大白话给你讲透。
 
-## 同一任务如何在本地执行
+## 1. 三个最核心的名词：任务（Task）、运行（Run）、尝试（Attempt）
 
-[入门项目](./quickstart)使用 Miniflare 在本机运行入口 Worker、Durable Objects、D1、R2 和 Queues。本地 Supervisor 把已发布的任务包交给 Node.js 子进程执行。无需 Docker 或云端账号。控制台读取本机控制面的运行记录。部署到云端后，同一个任务也可以在 Cloudflare Container 里执行。
+- **任务（Task）** —— 你写在 `workers/` 里的函数定义（比如菜谱「怎么做汇总报表」）。
+- **运行（Run）** —— 你的网站每调用一次 `tasks.trigger`，就生成一张带唯一 `runId` 的任务工单。
+- **尝试（Attempt）** —— 平台实际去执行这张工单的每一次努力。如果第 1 次尝试碰到网络抖动报错，平台等 2 秒启动第 2 次尝试——两次尝试共用**同一个 `runId`**。
+
+## 2. 为什么本地 `npm run dev` 不需要装 Docker？
+
+在入门项目里运行 `npm run dev` 时，FlareTask 利用 Cloudflare 官方的 **Miniflare** 引擎，直接在你电脑的 Node.js 里原地模拟了完整的 Worker、Durable Objects、D1 数据库、R2 存储和队列，并拉起独立的 Node.js 子进程来跑你的任务代码：
 
 ```text
-trigger.ts → Worker → 调度器 → Supervisor → 任务进程
-                        ↑                    │
-                        └──── 结果或错误 ────┘
+trigger.ts ──▶ 本地网关 Worker ──▶ 调度器 DO ──▶ 本地 Supervisor ──▶ 你的任务子进程
+                                       ▲                                   │
+                                       └──────── 实时日志与返回结果 ────────┘
 ```
 
-运行 `npm run dev` 后可以观察代码变更的效果，运行 `npm run tour` 能体验任务失败或等待审批的处理过程。这两种会话把本地历史保存在 `.flaretask/local/` 下。一次性运行使用临时存储。
+正因为本地和云端用的是同一套调度内核，所以并发排队、失败自动重试、定时唤醒和工作流断点恢复在本机和云端的表现完全一致。
 
-## Cloudflare 如何调度任务
+## 3. 上云之后，6 个 Cloudflare 服务各司其职
 
-FlareTask 可以完全运行在 Cloudflare 上。任务需要访问内网或专用硬件时，也可以[接入自有服务器](./runners)。
+默认情况下，FlareTask **100% 运行在你自己的 Cloudflare 账号上**，不需要任何外部服务器：
 
-| Cloudflare 服务 | 在 FlareTask 中的用途 |
+| Cloudflare 服务 | 在 FlareTask 里负责什么 |
 | --- | --- |
-| [Workers](https://developers.cloudflare.com/workers/) | 接收 API 请求、验证凭据、处理执行回调 |
-| [Durable Objects](https://developers.cloudflare.com/durable-objects/) | 保存运行状态和检查点、管理任务队列、安排重试和分发任务 |
-| [Containers](https://developers.cloudflare.com/containers/) | 执行托管池中的已发布任务 |
-| [R2](https://developers.cloudflare.com/r2/) | 存储代码、依赖、大型输入、日志与产物 |
-| [Queues](https://developers.cloudflare.com/queues/) | 将运行状态事件投递给更新查询索引的 Worker |
-| [D1](https://developers.cloudflare.com/d1/) | 保存项目和版本信息、运行查询索引及死信记录 |
+| **[Workers](https://developers.cloudflare.com/workers/)** | 接收网站发来的 API 请求、验证密钥、托管网页控制台（`/console`）并接收容器回调 |
+| **[Durable Objects](https://developers.cloudflare.com/durable-objects/)** | 内置强一致 SQLite 的**核心调度大脑**：负责防重校验、并发排队、重试计时、Cron 闹钟与工作流休眠状态 |
+| **[Containers](https://developers.cloudflare.com/containers/)** | 真正执行你打包好的 Node.js 24 任务代码，默认支持最多 4 个容器实例并行处理（可随时按需扩容） |
+| **[R2](https://developers.cloudflare.com/r2/)** | 存放任务代码包、每 2.5 秒流式上报的日志分块、任务生成的下载文件，以及超过 `128 KiB` 的大体积输入/输出 |
+| **[Queues](https://developers.cloudflare.com/queues/)** | 将运行状态变更异步投递到检索索引，保证高并发下调度器不被列表查询拖慢 |
+| **[D1](https://developers.cloudflare.com/d1/)** | 存储 AES-256-GCM 加密后的运行时密钥、版本记录、机器权限、死信队列以及保留 30 天的历史运行检索表 |
 
-图中的任务队列由调度器 Durable Object 管理。运行状态变化后，Cloudflare Queues 负责传递状态事件。
+*（如果你的某个特殊任务必须连公司内网数据库或用本地显卡跑模型，也可以单独把那个任务指派给[自有服务器](./runners)，依然由 Cloudflare 统一排队和监控——可以在首页[动态架构图](/zh#how-it-works)点击切换「Cloudflare / 自托管」直观查看区别。）*
 
-在[任务分发图](/zh#how-it-works)中点击「自托管」，云边界会收窄，调度器和队列仍留在 Cloudflare 内。发布时，FlareTask 将任务代码和依赖包存入 R2。默认模式下，代码也在 Cloudflare Containers 内运行。选择自托管时，Agent 会下载代码包，在自己的服务器上执行。Cloudflare 仍负责跟踪运行状态、处理重试和分发排队中的任务。
+## 4. 一次云端任务的完整生命周期
 
-在两种模式间切换时，模拟应用会持续提交四种独立任务。发起请求的应用可以是网站后端、API 或 Cloudflare Worker，无需安装任务执行 Agent。在自托管模式下把服务器减到零，就能看到任务在 Cloudflare 上排队。演示队列达到 12 个待执行任务时，应用暂缓发送。接入服务器后，任务会继续执行。实际并发度取决于[队列限制](./queues)和可用容量。
+1. **打包发布（`npm run deploy`）**：CLI 在本机打包 TypeScript 代码与外部依赖，校验导出项后将带 SHA-256 摘要的归档上传至 R2，激活为新默认版本。
+2. **极速接单（`tasks.trigger`）**：网关 Worker 校验项目密钥，自动把超过 `128 KiB` 的大参数转存 R2，按并发键路由到对应调度器并立即返回 `runId`。
+3. **排队与事件驱动分配容器**：Scheduler Durable Object 检查防重键和队列并发名额，通过事件驱动的公平等待队列（`ManagedCapacityDO`）即时复用空闲容器——其中轻量 `machine: "io"` / `pool: "worker"` 任务支持**单容器复用 16 路并发**，重型 `basic`/`standard-*` 任务独享容器实例。
+4. **隔离执行与实时回传**：容器内的 Supervisor 按 `machine` 规格设置 V8 内存上限与进程树回收机制并启动独立子进程执行任务，每 2.5 秒增量推送日志、定时续租心跳，跑完后上报结果并瞬时唤醒 `/wait` 长连接（无高频轮询）。
+5. **归档、告警与索引清理**：运行详情在调度器热存储中保留 **7 天**，第 8–30 天仍可在 D1 归档索引中查询并完整还原内联或 R2 签名 `output`；彻底失败进入死信队列时可自动推送 HMAC-SHA256 签名告警 Webhook，到期后通过带索引的节流 GC 自动清理过期 D1 记录与 R2 日志产物。
 
-## 跟踪一次运行
+## 5. 工作流（Workflow）为什么能免费「睡」24 小时？
 
-假设用户要求汇总两个数字。服务端提交 `report.summary` 和输入 `{ rows: [2, 3] }`，拿到 `runId`。此时网站就可以向有权限的用户返回这个 ID，由 FlareTask 在后台继续处理报告。
+当 [`workflow()`](./workflows) 执行到 `await ctx.sleep("24h")` 或 `await ctx.waitForApproval("publish")` 时，调度器会把唤醒条件写进 Durable Object 的 SQLite 里，然后**立刻结束当前容器租约、释放容器名额**。在等待的 24 小时里没有任何容器在空转计费！等到闹钟到期或有人点了「批准」，调度器重新把同一个 `runId` 放回队列，新进程瞬间跳过前面已完成并存档的 `ctx.step(...)`，直接接着往下跑。
 
-| 阶段 | 平台做了什么 |
-| --- | --- |
-| 发布 | CLI 构建版本清单，把代码包和依赖包上传至 R2。清单记录任务、定时计划、执行配置和包摘要 |
-| 接收 | 网关 Worker 验证项目和环境，选择任务版本，按幂等键选择调度分片。超过 128 KiB 的输入转存 R2 |
-| 调度 | Scheduler Durable Object 将运行写进 SQLite，检查幂等键、等待计划时间并执行当前分片内的并发限制 |
-| 分发 | 托管任务由 Instance Durable Object 启动或复用容器。已连接的执行器通过 WebSocket 向 Pool Durable Object 报告空闲容量并接收任务 |
-| 执行 | 执行器确认租约，运行任务并持续续租，然后用同一组尝试 ID 和租约 ID 上报结果 |
-| 查询 | 运行详情直接读取调度器。状态事件通过发件箱和 Cloudflare Queues 写入 D1，供检索和查看死信。日志、产物和大体积数据存放在 R2 |
+## 6. 「至少执行一次」与外部写操作防重
 
-**版本**指一次发布的任务快照。**执行池**决定任务在哪里运行。**队列**限制同时占用执行资源的运行数。多个调度分片分别计算并发数量，详见[队列与并发](./queues)。
-
-托管容量由整个容器应用共享。所有实例都在忙时，待执行任务继续排队，不消耗尝试次数。有其他环境需要时，调度器可以回收空闲容器，让出容量。正在执行的任务会保留名额。冷启动仍然需要时间。
-
-## 暂停和恢复工作流
-
-[工作流](./workflows)是一种可以持久保存等待状态的任务。暂停时，调度器把定时器、事件或子任务 ID 保存到 Durable Object 的 SQLite 中，结束执行租约并释放并发名额。定时器到期、匹配事件到达或子任务结束后，原运行重新排队。执行器从头重放工作流，复用已提交的步骤和已完成的等待结果。整个过程由现有调度器处理，无需配置 Cloudflare Workflows 绑定。
-
-## 理解运行状态
-
-常见的执行顺序是 `queued`、`leased`、`running`、`succeeded`。任务也可能需要等待版本、等待指定时间、失败后重试，或在没有结果的情况下结束。
-
-| 状态 | 含义 |
-| --- | --- |
-| `waiting_release` | 正在等待指定版本就绪 |
-| `scheduled` | 尚未到最早执行时间 |
-| `queued` | 满足执行时间要求，等待可用容量 |
-| `leased` | 已给执行器分配租约，等待确认 |
-| `running` | 执行器已确认本次尝试 |
-| `waiting` | 工作流已暂停。定时器、事件或子任务可以唤醒它，不消耗重试次数 |
-| `retry_wait` | 出现可重试的错误或租约过期，等待退避时间结束 |
-| `cancelling` | 已向正在执行的尝试发出停止请求 |
-| `succeeded`、`failed`、`cancelled` | 运行已结束。重新执行会创建新的运行 |
-
-需要准确的当前状态时，读取[运行详情](./runs)。列表依赖异步更新的索引，可能延迟或跳过某些中间状态。
-
-## 发生故障时
-
-假设第 1 次尝试已经写入外部系统，但机器在上报成功前断线。租约过期后，如果还有剩余尝试次数，调度器可以启动第 2 次尝试。即使环境默认版本已经切换，两次尝试仍属于同一次运行，并沿用原发布版本。旧租约下的迟到结果无法覆盖当前结果。
-
-**外部操作可能发生多次。** 调度器无法判断外部写入是否成功。可在目标系统中使用稳定的业务键，例如在订单 ID 上建立唯一约束。还需要了解以下三种机制各自的边界。
-
-- [触发幂等键](./queues)在一段时间内合并相同的提交。用同一个键提交其他任务或不同的序列化输入可能产生冲突。
-- [步骤检查点](./workflows)让同一次运行后续的尝试复用已记录的结果。如果写入成功后、保存检查点前发生崩溃，仍有重复执行的可能。
-- 取消会请求停止任务。已提交的事务和已经送达的消息无法由此撤回。
-
-## 选择执行位置
-
-托管和自托管执行器加载已发布的归档。开发机每次读取本地源码，改动文件可能改变后续尝试的行为。若要验证某个固定版本，请先发布归档，再选择托管或自托管执行池。参阅[执行器接入](./runners)和[发布与回滚](./deployment)。
+和所有分布式任务队列一样，假设某台机器在**刚刚调用完扣款接口、但还没来得及向调度器汇报成功的那一毫秒**突然断电，租约超时后调度器会启动第 2 次尝试。想要在极端故障下也做到滴水不漏，记住三招配合：
+- 触发时传 **`idempotencyKey`**，挡住前端连点或上游重复提交；
+- 多步操作包进 **`ctx.step(...)`**，后面步骤失败重试时自动跳过前面已成功的步骤；
+- 调 Stripe 扣款或写核心订单表时，顺手把 **`ctx.idempotencyKey`** 或订单唯一号传给对方做唯一约束。

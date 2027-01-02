@@ -326,11 +326,11 @@ export function architecture(zh) {
     ${deployment(t)}
     <div class="ops" id="publish-tasks">
       <div><h2>${t("One command to deploy.", "一条命令发布任务。")}</h2>
-      <div class="publish-cli">${terminal}<div class="deploy-line block"><span aria-hidden="true">$</span><code>flaretask deploy</code>
+      <div class="publish-cli">${terminal}<div class="deploy-line block"><span aria-hidden="true">$</span><code>npm run deploy</code>
           <button data-copy aria-label="${t("Copy deploy command", "复制发布命令")}" title="${t("Copy deploy command", "复制发布命令")}">${icon("Copy", 14)}</button></div></div></div>
-      <div><p>${t("Set up Cloudflare once, then publish tasks with the CLI. FlareTask takes care of scheduling, retries and execution. Need private network access or a GPU? Connect your own servers. Start an agent or stop an idle one to adjust capacity without redeploying.", "配置好 Cloudflare 环境后，运行一条命令即可发布任务。FlareTask 负责任务调度、重试和执行。需要访问内网或使用 GPU 时，也可以接入自有服务器。启动已登记的 Agent 或停止空闲的 Agent 即可扩缩容，无需重新发布。")}</p>
+      <div><p>${t("Run this in your starter folder. Sign in to Cloudflare and confirm the account and tasks. FlareTask sets up the resources, runs a test and publishes your tasks. Use the same command for updates. Cloudflare charges may apply.", "在入门项目文件夹里执行这条命令。登录 Cloudflare，确认账号和任务清单后，FlareTask 会准备资源、执行测试并发布任务。以后更新任务也用这条命令。Cloudflare 可能收取费用。")}</p>
       <div class="ops-links">
-      <a href="${doc("deployment")}">${t("Deploy tasks", "发布任务")} ${icon("ArrowRight", 15)}</a>
+      <a href="${doc("deploy")}">${t("Deploy tasks", "发布任务")} ${icon("ArrowRight", 15)}</a>
       <a href="${doc("runners")}">${t("Compare execution pools", "了解执行池")} ${icon("ArrowRight", 15)}</a>
       </div></div>
     </div>

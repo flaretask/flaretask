@@ -1,12 +1,14 @@
-# 定义任务
+# 定义任务与参数校验
 
-在任务文件中导出一个带有固定 ID 的函数定义，FlareTask 就能按 ID 调用它。用 `task` 描述受信任的输入，用 `schemaTask` 在执行时校验来自表单、接口或 Webhook 的数据。
+一个 FlareTask 任务就是一个带有固定字符串 `id` 和 `async run(input, ctx)` 处理函数的导出对象。把任务文件放进 `workers/` 目录，FlareTask 就会自动扫描、打包并在云端运行它们。
 
-如果任务需要等待外部事件、审批、定时器或子任务，并在等待时释放名额，可以使用 [`workflow()`](./workflows)。它支持相同的任务选项和可选的 Zod `schema`。
+- **`task()`**：适合你自己的服务端内部调用、参数已经确定的简单任务。
+- **`schemaTask()`**：使用 **Zod**（同时兼容 Zod 3 和 Zod 4）在运行前自动校验数据格式，并自动补全可选字段的默认值。
+- 如果任务中途需要暂停几小时、等外部 Webhook 回调或等待人工点击审批，请使用配置完全一致的 [`workflow()`](./workflows)。
 
-## 写一个任务
+## 1. 用 `task()` 写一个最简任务
 
-将下面的代码放进 `workers/report.ts`。`run` 的第一个参数是调用方提交的数据，第二个参数是本次执行的上下文。返回值会成为这次运行的输出。
+在 `workers/` 下新建文件（例如 `workers/report.ts`）。`run` 接收输入参数 `input` 和上下文 `ctx`，返回任意可转为 JSON 的数据：
 
 ```ts
 import { task } from "@flaretask/sdk"
@@ -14,17 +16,15 @@ import { task } from "@flaretask/sdk"
 export const countRows = task({
   id: "report.count",
   async run(input: { rows: number[] }, ctx) {
-    ctx.logger.info("Counting rows", { count: input.rows.length })
+    ctx.logger.info("正在统计行数", { count: input.rows.length })
     return { count: input.rows.length }
   },
 })
 ```
 
-TypeScript 可以检查调用方传入的 `rows`。如果数据来自项目外部，还要在运行时检查它的形状。
+## 2. 用 `schemaTask()` 自动校验参数与补默认值
 
-## 用 Zod 校验输入
-
-在同一文件中加入下面的定义。这个示例会同步校验输入，给省略 `decimals` 的请求补上默认值。入门项目包含 Zod 4。请在已有任务项目中把 `zod` 声明为直接依赖，SDK 同时支持 Zod 3 和 4。
+当输入数据来自用户表单、Webhook 或外部接口时，加上 Zod `schema` 可以在进入 `run` 之前自动完成格式校验和默认值填充（如下面的 `decimals` 默认补为 `2`）：
 
 ```ts
 import { schemaTask } from "@flaretask/sdk"
@@ -36,60 +36,61 @@ export const summary = schemaTask({
     rows: z.array(z.number().finite()).min(1),
     decimals: z.number().int().min(0).max(4).default(2),
   }),
+  maxDuration: "2m",
+  retry: { maxAttempts: 3 },
   async run({ rows, decimals }) {
     const sum = rows.reduce((total, n) => total + n, 0)
-    return { count: rows.length, mean: (sum / rows.length).toFixed(decimals) }
+    return {
+      count: rows.length,
+      mean: (sum / rows.length).toFixed(decimals),
+    }
   },
 })
 ```
 
-提交 `{ rows: [2, 3] }` 会得到 `{ count: 2, mean: "2.50" }`。提交空数组仍可能先拿到运行 ID，执行器加载任务后才调用 `safeParse`。校验失败会产生 `SCHEMA_VALIDATION_ERROR`，跳过任务钩子和 `run`，也不会自动重试。需要在 HTTP 响应中立即返回表单错误时，可在提交前复用同一份 schema。
+如果调用方传了空数组 `{ rows: [] }`，任务会立即以 `SCHEMA_VALIDATION_ERROR` 结束，不会白白浪费重试次数。
 
-## 让调用方继承类型
+> [!TIP] 想在网页表单提交瞬间就提示格式错误？
+> 后台任务是异步执行的，`tasks.trigger` 会先快速返回 `runId`，再由容器加载任务执行 Zod 校验。如果你想在 API 响应里当场给前端返回表单报错，可以把这份 `z.object(...)` 单独导出，在你的网站接口里先调一次 `.safeParse()`。
 
-在项目根目录的服务端模块中只导入任务类型，避免把执行代码和它的依赖加载进请求处理程序。调用前请按[触发任务](./trigger)配置服务端环境变量。
+## 3. 让网站调用方自动继承 TypeScript 类型
+
+如果网站代码和 `workers/` 在同一个仓库里，使用 `import type` 只导入类型——既能获得完整的参数自动补全，又不会把后台任务和它的重型依赖打包进网站接口：
 
 ```ts
-import { tasks, type TaskPayload, type TaskOutput } from "@flaretask/sdk"
+import { tasks, type TaskOutput, type TaskPayload } from "@flaretask/sdk"
 import type { summary } from "./workers/report"
 
-type Input = TaskPayload<typeof summary>
-type Output = TaskOutput<typeof summary>
+type SummaryInput = TaskPayload<typeof summary>
+type SummaryResult = TaskOutput<typeof summary>
 
-export async function summarize(input: Input): Promise<Output> {
+export async function runSummaryAndWait(input: SummaryInput): Promise<SummaryResult> {
   const result = await tasks.triggerAndWait<typeof summary>("report.summary", input)
   if (!result.ok) throw new Error(result.error.message)
   return result.output
 }
 ```
 
-`Input` 使用 `z.input`，允许省略 `decimals`。`run` 接收 `z.output`，其中 `decimals` 已经是数字。`Output` 由异步函数的返回值推导。泛型检查数据类型，字符串 ID 仍需与发布的定义保持一致。
+*（因为 `decimals` 在 Zod 里配了 `.default(2)`，`TaskPayload<typeof summary>` 会贴心地允许调用方省略 `decimals`，而在 `run` 函数内部它已经是确定的 `number` 类型！）*
 
-## 任务选项
+## 4. 任务配置项一览
 
-| 字段 | 行为 |
+除 `id` 和 `run`（以及 `schemaTask` 的 `schema`）必填外，其余选项均可省略。如果你在项目根目录的 [`task.config.ts`](./config) 里配置了全局默认值，单个任务未填写的选项会自动继承全局配置。
+
+| 配置项 | 默认值与作用 |
 | --- | --- |
-| `id` | 1 到 128 个字符，可用英文字母、数字、点、下划线和连字符。同一版本中必须唯一 |
-| `run` | 异步处理函数。输入和输出使用可序列化为 JSON 的值 |
-| `schema` | `schemaTask` 必填。使用支持同步 `safeParse` 的 Zod schema |
-| `pool` | 默认 `cloudflare`，自有执行器使用 `self-hosted:<poolId>` |
-| `runtime`、`machine` | 默认 `node22-slim` 和 `basic`。实际镜像和容量取决于执行环境的部署配置 |
-| `requiredCaps` | 能力标签会写入发布清单。需要特定硬件时请显式选择已配置的资源池 |
-| `maxDuration` | 单次尝试的时限，默认 300 秒。可写 `"10m"` 或秒数，取整后范围为 1 到 604800 秒。优先于旧字段 `timeoutSec` |
-| `leaseDurationSec` | 执行租约长度，默认 60 秒，范围 15 到 600 秒。运行中的执行器会续租 |
-| `queue`、`concurrency` | 设置[共享队列与按键并发](./queues) |
-| `retry` 和生命周期钩子 | 设置[重试策略并处理成功或失败](./runtime) |
+| `id` | **必填。** 任务唯一名称（`1–128` 个字符，支持英文字母、数字、`.`、`_`、`-`），请直接写固定的字符串字面量，如 `"email.welcome"` |
+| `run(input, ctx)` | **必填。** 异步处理函数，输入与返回值均使用可序列化为 JSON 的普通对象（日期请传 ISO 字符串，大文件用 `ctx.artifacts.upload`） |
+| `schema` | **`schemaTask` 必填**（`workflow` 可选）。支持同步 `.safeParse()` 的 Zod 3 或 Zod 4 Schema |
+| `maxDuration` | 单次尝试超时上限。默认 `"5m"`（300 秒），支持 `"30s"`、`"10m"`、`"2h"` 等写法，最高 `"7d"` |
+| `retry` | 失败自动重试策略，默认最多执行 `3` 次（首次 + 重试 2 次），详见[日志、文件与重试](./runtime) |
+| `queue`、`concurrency` | 限制共享队列总并发数，或按单客户 ID 排队，详见[并发、延迟与防重](./queues) |
+| `pool` | 默认 `"cloudflare"`（Cloudflare 托管容器）；设为 `"worker"` 可启用轻量 I/O 单容器 16 并发快车道；填 `"self-hosted:<池名>"` 可发往[你自己的服务器](./runners) |
+| `machine` | 内存与并发规格预设：`"io"` *（单容器复用 16 路并发 I/O 任务，128 MiB 堆上限）*、`"lite"`、`"basic"` *（默认）* 或 `"standard-1"` 至 `"standard-4"`，会自动调整执行子进程的 V8 内存上限与容器规格 |
+| `runtime` | 运行时环境标识（一键引导部署默认 `"node24-slim"`；自定义环境也支持 `"node22-slim"`、`"node22-media"`、`"node22-browser"`） |
+| `requiredCaps` | 可选硬件能力标签数组（如 `["gpu", "ffmpeg"]`），仅分发给声明了对应能力的自托管服务器 |
+| `onStartAttempt`、`onSuccess`、`catchError`、`onFailure` | 任务生命周期钩子，详见[日志、文件与重试](./runtime) |
 
-日期建议转为 ISO 字符串。大文件用 `ctx.artifacts.upload` 存储，只在返回值中保留文件标识和必要的元数据。
-
-## 发现与发布
-
-`flaretask scan` 默认查找 `workers/`，该目录不存在时会尝试 `src/trigger/`。也可以在 `task.config.ts` 中显式配置多个目录。
-
-```ts
-import { defineConfig } from "@flaretask/sdk"
-
-export default defineConfig({ dirs: ["./workers", "./src/jobs"] })
-```
-
-只列出实际存在的目录。使用字面量 ID，直接导出任务，并将外部调用和数据库写入放进 `run`。`flaretask build` 会加载打包后的模块检查导出，顶层代码在构建时也会执行。检查清单后再用 `flaretask deploy` 发布。
+> [!NOTE] 保证任务被顺利扫描到的两个好习惯
+> 1. **直接导出任务并使用固定字符串 ID**（`export const myTask = task({ id: "my.task", ... })`），默认扫描 `workers/` 目录（若不存在则找 `src/trigger/`，也可在 [`task.config.ts`](./config) 自定义）。
+> 2. **把发请求、连数据库的操作放在 `run()` 函数内部**。打包构建时 CLI 会加载一次模块来核对导出列表，顶层代码不要直接读取生产密钥或发起网络连接。

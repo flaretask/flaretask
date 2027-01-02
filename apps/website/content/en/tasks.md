@@ -1,12 +1,14 @@
-# Define a task
+# Define tasks & Zod validation
 
-Export a task with a stable ID so FlareTask can run it by name. Use `task` for trusted input and `schemaTask` to validate data from forms, APIs, or webhooks at execution time.
+A task is an exported TypeScript definition with a stable string `id` and an `async run(input, ctx)` function. Export tasks from your `workers/` folder and FlareTask discovers, bundles and runs them automatically.
 
-Use [`workflow()`](./workflows) to wait for external events, approvals, timers or child tasks while freeing execution capacity. It supports the same task options and an optional Zod `schema`.
+- Use **`task()`** when input comes from your own trusted server code.
+- Use **`schemaTask()`** when you want automatic runtime validation and default values with **Zod** (both Zod 3 and Zod 4 work out of the box).
+- Need to pause for hours, wait for a webhook or request human approval? Use [`workflow()`](./workflows), which accepts the same options.
 
-## Write a task
+## 1. Write a basic `task()`
 
-Put this example in `workers/report.ts`. The first argument to `run` contains the submitted data. The second is the context for this attempt. The return value becomes the run's output.
+Create a file inside `workers/`, such as `workers/report.ts`. Your `run` function receives `(input, ctx)` and returns any JSON-serializable value:
 
 ```ts
 import { task } from "@flaretask/sdk"
@@ -20,11 +22,9 @@ export const countRows = task({
 })
 ```
 
-TypeScript checks the shape of `rows` at typed call sites. Add runtime validation when the data comes from outside your application.
+## 2. Validate inputs and fill defaults with `schemaTask()`
 
-## Validate input with Zod
-
-Add this definition to the same file. It validates input synchronously and supplies a default when the caller omits `decimals`. The starter includes Zod 4. In an existing project, declare `zod` as a direct dependency. The SDK supports both Zod 3 and 4.
+Adding a Zod `schema` checks incoming JSON before `run` executes and fills in optional defaults (like `decimals: 2` below):
 
 ```ts
 import { schemaTask } from "@flaretask/sdk"
@@ -36,60 +36,61 @@ export const summary = schemaTask({
     rows: z.array(z.number().finite()).min(1),
     decimals: z.number().int().min(0).max(4).default(2),
   }),
+  maxDuration: "2m",
+  retry: { maxAttempts: 3 },
   async run({ rows, decimals }) {
     const sum = rows.reduce((total, n) => total + n, 0)
-    return { count: rows.length, mean: (sum / rows.length).toFixed(decimals) }
+    return {
+      count: rows.length,
+      mean: (sum / rows.length).toFixed(decimals),
+    }
   },
 })
 ```
 
-The input `{ rows: [2, 3] }` produces `{ count: 2, mean: "2.50" }`. An empty array can still yield a run ID because the executor calls `safeParse` after loading the task. Invalid input produces `SCHEMA_VALIDATION_ERROR`, skips the lifecycle hooks and `run`, and prevents automatic retries. To return immediate form errors in an HTTP response, reuse the schema before submitting the task.
+If a caller passes `{ rows: [] }`, FlareTask fails the run immediately with `SCHEMA_VALIDATION_ERROR` without wasting retries.
 
-## Share types with callers
+> [!TIP] Validate forms before triggering if you want instant UI errors
+> Because tasks run asynchronously in the background, `tasks.trigger` returns a `runId` first and Zod validates inside the worker. If you also want instant form error messages in an HTTP response, export your `z.object(...)` schema and call `.safeParse()` in your API route too.
 
-Import just the task type in a server module at the project root. This keeps the task implementation and its dependencies out of the request handler. First [configure your server environment](./trigger).
+## 3. Share input and output types with your app
+
+When your app and `workers/` live in the same repository, use `import type` so TypeScript checks your inputs and return values without bundling worker code into your web server:
 
 ```ts
-import { tasks, type TaskPayload, type TaskOutput } from "@flaretask/sdk"
+import { tasks, type TaskOutput, type TaskPayload } from "@flaretask/sdk"
 import type { summary } from "./workers/report"
 
-type Input = TaskPayload<typeof summary>
-type Output = TaskOutput<typeof summary>
+type SummaryInput = TaskPayload<typeof summary>
+type SummaryResult = TaskOutput<typeof summary>
 
-export async function summarize(input: Input): Promise<Output> {
+export async function runSummaryAndWait(input: SummaryInput): Promise<SummaryResult> {
   const result = await tasks.triggerAndWait<typeof summary>("report.summary", input)
   if (!result.ok) throw new Error(result.error.message)
   return result.output
 }
 ```
 
-`Input` uses `z.input`, so callers can omit `decimals`. The handler receives `z.output`, where `decimals` is a number. TypeScript infers `Output` from the async function's return value. The generic checks the data types. The string ID must still match the deployed task.
+*(Because `decimals` has `.default(2)` in the Zod schema, `TaskPayload<typeof summary>` automatically makes `decimals` optional for callers while guaranteeing it is a `number` inside `run`!)*
 
-## Task options
+## 4. All task options
 
-| Field | Behavior |
+Every field except `id` and `run` (plus `schema` on `schemaTask`) is optional. Project-wide defaults set in [`task.config.ts`](./config) apply automatically whenever you omit a setting on an individual task.
+
+| Option | Default & behavior |
 | --- | --- |
-| `id` | Unique within a release. Use 1–128 letters, digits, dots, underscores, or hyphens |
-| `run` | Async handler. Use JSON-serializable values for both input and output |
-| `schema` | Required by `schemaTask`. Use a Zod schema that supports synchronous `safeParse` |
-| `pool` | Defaults to `cloudflare`. Use `self-hosted:<poolId>` for your own runners |
-| `runtime`, `machine` | Default to `node22-slim` and `basic`. The deployed execution environment determines available images and capacity |
-| `requiredCaps` | Capability labels appear in the release manifest. Select a pool with the hardware your task needs |
-| `maxDuration` | Per-attempt timeout, default 300 seconds. Accepts durations such as `"10m"` or seconds, from 1 to 604800 after rounding. Takes precedence over the legacy `timeoutSec` |
-| `leaseDurationSec` | Execution lease, default 60 seconds, range 15–600. Active runners renew the lease |
-| `queue`, `concurrency` | Configure [shared queues and per-key limits](./queues) |
-| `retry` and lifecycle hooks | Set a [retry policy and handle success or failure](./runtime) |
+| `id` | **Required.** Unique task name (`1–128` characters using letters, digits, `.`, `_`, `-`), written as a string literal like `"email.welcome"` |
+| `run(input, ctx)` | **Required.** Async handler taking JSON-serializable input and returning a JSON-serializable result |
+| `schema` | **Required on `schemaTask`** (optional on `workflow`). Any Zod 3 or Zod 4 schema supporting synchronous `.safeParse()` |
+| `maxDuration` | Per-attempt time limit. Defaults to `"5m"` (`300` seconds), configurable from `"1s"` up to `"7d"` (`604,800` seconds) |
+| `retry` | Automatic retry settings—defaults to `3` attempts with exponential backoff. See [Logs, files & retries](./runtime) |
+| `queue`, `concurrency` | Limit parallel runs across a shared queue or per customer key. See [Concurrency & delays](./queues) |
+| `pool` | Defaults to `"cloudflare"` (Cloudflare Containers). Set `"worker"` for lightweight I/O multiplexing (up to 16 concurrent jobs per container), or `"self-hosted:<name>"` for [your own servers](./runners) |
+| `machine` | Memory & concurrency tier: `"io"` *(up to 16 concurrent I/O tasks per container, 128 MiB heap)*, `"lite"`, `"basic"` *(default)*, or `"standard-1"` through `"standard-4"`. Configures the worker’s V8 heap ceiling and container tier |
+| `runtime` | Runtime profile label (`"node24-slim"` in guided deployments; also supports `"node22-slim"`, `"node22-media"`, `"node22-browser"` on custom environments) |
+| `requiredCaps` | Optional string array (e.g. `["gpu", "ffmpeg"]`). Only self-hosted runners advertising all listed capabilities will pick up the run |
+| `onStartAttempt`, `onSuccess`, `catchError`, `onFailure` | Lifecycle hooks around each attempt—see [Logs, files & retries](./runtime) |
 
-Convert dates to ISO strings. For large files, call `ctx.artifacts.upload` and return the file ID and any metadata the caller needs.
-
-## Discover and deploy
-
-`flaretask scan` looks for `workers/` first and tries `src/trigger/` when that directory is absent. You can also configure multiple directories in `task.config.ts`.
-
-```ts
-import { defineConfig } from "@flaretask/sdk"
-
-export default defineConfig({ dirs: ["./workers", "./src/jobs"] })
-```
-
-List only directories that exist. Use literal task IDs and export each task directly. Put external calls and database writes inside `run`. The `flaretask build` command loads the bundled modules to check exports, so top-level code runs at build time too. Review the manifest before running `flaretask deploy`.
+> [!NOTE] Two rules for clean task discovery
+> 1. **Export tasks directly with literal IDs** (`export const myTask = task({ id: "my.task", ... })`) inside `workers/` (or `src/trigger/`, or custom folders in [`task.config.ts`](./config)).
+> 2. **Keep API calls and database connections inside `run()`**. During `flaretask build`, FlareTask imports your bundle once to inspect exported tasks—so top-level module code shouldn't connect to production databases or require secrets.

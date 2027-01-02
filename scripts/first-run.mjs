@@ -103,6 +103,20 @@ await sandbox(async cwd => {
   await run(app, ["npm", ...install])
   if (!demo) {
     await task("typecheck")
+    const missing = await run(app, ["npm", "run", "trigger"], { expectFailure: true })
+    assert.match(missing, /Run npm run deploy first/)
+    assert.doesNotMatch(missing, /\bat .*\.(?:m?js|ts):\d+/)
+    const preview = await run(app, ["npm", "run", "deploy", "--", "--dry-run"])
+    assert.match(preview, /report\.summary/)
+    assert.match(preview, /No automatic schedules/)
+    assert.doesNotMatch(preview, /tour\.daily|tour\.review/)
+    assert.match(await run(app, ["npm", "run", "deploy"], { expectFailure: true }), /interactive terminal/)
+    assert.match(await run(app, ["npm", "run", "remove"], { expectFailure: true }), /interactive terminal/)
+    assert.match(await run(app, ["npm", "run", "dashboard"], { expectFailure: true }), /interactive terminal/)
+    assert.match(await run(app, ["npm", "run", "deploy"], {
+      env: { TASK_PLATFORM_API_URL: "https://example.invalid" }, expectFailure: true,
+    }), /TASK_PLATFORM_API_KEY/)
+    assert.ok(!(await readdir(app)).includes(".flaretask"), "Preview or cancellation created deployment state")
     assert.match(await task("scan"), /report\.summary/)
     assert.match(await task("build"), /tour\.review/)
   }

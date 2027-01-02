@@ -20,7 +20,7 @@ export const packages = [
   ["apps/self-hosted-agent", "@flaretask/agent", ["@flaretask/protocol", "@flaretask/runtime-supervisor"]],
   ["packages/local", "@flaretask/local", []],
   ["packages/create-flaretask", "create-flaretask", []],
-  ["packages/cli", "@flaretask/cli", ["@flaretask/agent", "@flaretask/protocol", "@flaretask/sdk", "create-flaretask"]],
+  ["packages/cli", "@flaretask/cli", ["@flaretask/agent", "@flaretask/local", "@flaretask/protocol", "@flaretask/sdk", "create-flaretask"]],
 ]
 
 export function validatePackage(workspace, pkg, version) {
@@ -90,6 +90,15 @@ export function checkPacked(row, packed, dir) {
       if (/^\d+_[\w-]+\.sql$/.test(migration)) expected.push("dist/" + migration)
     }
   } else {
+    if (name === "@flaretask/cli") {
+      for (const file of ["cloud.mjs", "cloud-login.mjs", "cloud-provider.mjs", "cloud-deploy.mjs",
+        "template.json", "worker.mjs", "supervisor.mjs", "Dockerfile.managed-node22", "ZOD-LICENSE", "tour.sha256"]) {
+        expected.push("dist/cloud/" + file)
+      }
+      for (const migration of readdirSync(path.join(root, "apps/control-plane/migrations"))) {
+        if (/^\d+_[\w-]+\.sql$/.test(migration)) expected.push("dist/cloud/migrations/" + migration)
+      }
+    }
     for (const src of readdirSync(path.join(root, workspace, "src"))) {
       if (!/^[\w-]+\.ts$/.test(src)) continue
       for (const ext of [".js", ".d.ts", ".js.map", ".d.ts.map"]) expected.push("dist/" + src.slice(0, -3) + ext)

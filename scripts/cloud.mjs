@@ -4,12 +4,13 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { buildSupervisor, check, CloudError, cloudProvider, root, sha, workerConfig } from "./cloud-provider.mjs";
+import { buildSupervisor, check, CloudError, cloudProvider, managedImage, root, sha, workerConfig } from "./cloud-provider.mjs";
 
 const usage = `npm run cloud -- <command> --name <slug>
-  plan [--cap 1] [--image <Cloudflare registry digest>] [--save]
+  plan [--cap 1] [--image <cloudflare/debian-trixie or Cloudflare registry digest>] [--save]
   doctor [--remote [--smoke --apply --confirm <slug>]]
-  setup | upgrade | rotate-key  [--apply --confirm <slug>]
+  setup | rotate-key [--apply --confirm <slug>]
+  upgrade [--cap <n>] [--apply --confirm <slug>]
   revoke-key         [--apply --confirm revoke:<previous-key-id>]
   destroy            [--apply --confirm delete:<slug>]
 
@@ -26,7 +27,7 @@ const label = /^[a-z][a-z0-9-]{1,20}[a-z0-9]$/;
 const tagPattern = /^wrangler-[a-z0-9]+$/;
 const token = () => randomBytes(32).toString("hex");
 
-function parse(argv) {
+export function parseCloudArgs(argv) {
   let parsed;
   try {
     const flag = { type: "boolean" }, text = { type: "string" };
@@ -40,7 +41,7 @@ function parse(argv) {
   const [command] = positionals;
   const mutate = ["apply", "confirm"];
   const options = { plan: ["save", "cap", "image"], doctor: ["remote", "smoke", ...mutate],
-    setup: mutate, upgrade: mutate, destroy: mutate, "rotate-key": mutate, "revoke-key": mutate };
+    setup: mutate, upgrade: ["cap", ...mutate], destroy: mutate, "rotate-key": mutate, "revoke-key": mutate };
   check(positionals.length === 1 && Object.hasOwn(options, command), "Expected plan, doctor, setup, upgrade, rotate-key, revoke-key or destroy.");
   const flags = tokens.filter(t => t.kind === "option").map(t => t.name);
   check(new Set(flags).size === flags.length && flags.every(f => f === "name" || options[command].includes(f)),
@@ -72,7 +73,7 @@ function validate(state, name) {
     JSON.stringify(state.names) === JSON.stringify(namesFor(name, state.nonce)), "Invalid deployment record or resource names.");
   check(state.account === null || accountId.test(state.account), "Invalid account ID in deployment record.");
   check(Number.isSafeInteger(state.cap) && state.cap > 0, "Use a positive integer for --cap.");
-  if (state.image !== null) {
+  if (state.image !== null && state.image !== managedImage) {
     const match = /^registry\.cloudflare\.com\/([a-f0-9]{32})\/[a-z0-9][a-z0-9_./-]*@sha256:[a-f0-9]{64}$/.exec(state.image);
     check(match && !state.image.includes("..") && (!state.account || match[1] === state.account),
       "Use a digest-pinned registry.cloudflare.com image from the selected account.");
@@ -86,9 +87,25 @@ function validate(state, name) {
       "Invalid resource identity.");
   }
   if (state.subdomain) check(/^[a-z0-9][a-z0-9-]{0,62}$/.test(state.subdomain), "Invalid workers.dev subdomain.");
+  if (state.verifiedRunId !== undefined) check(/^run_s\d+_[a-z0-9]{12,32}$/.test(state.verifiedRunId), "Invalid verification run.");
   const keyId = new RegExp("^" + state.names.key + "(-[a-f0-9]{12})?$");
   for (const key of [state.currentKey, state.pendingKey, ...Object.keys(state.previousKeys)]) {
     if (key !== undefined) check(keyId.test(key), "Invalid key receipt.");
+  }
+  check(state.linked === undefined || typeof state.linked === "boolean", "Invalid linked state flag.");
+  check(state.projectSlug === undefined || (typeof state.projectSlug === "string" && /^[a-zA-Z0-9._-]{1,80}$/.test(state.projectSlug)),
+    "Invalid project slug in deployment record.");
+  if (state.targets !== undefined) {
+    check(state.targets && typeof state.targets === "object" && !Array.isArray(state.targets), "Invalid targets map.");
+    for (const [targetKey, meta] of Object.entries(state.targets)) {
+      check(/^[a-zA-Z0-9._-]+:[a-z][a-z0-9-]{1,30}[a-z0-9]$/.test(targetKey) &&
+        meta && typeof meta === "object" &&
+        typeof meta.projectId === "string" && /^[a-zA-Z0-9._-]{1,80}$/.test(meta.projectId) &&
+        typeof meta.environment === "string" && /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/.test(meta.environment) &&
+        typeof meta.keyId === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(meta.keyId) &&
+        typeof meta.fingerprint === "string" && /^[a-f0-9]{64}$/.test(meta.fingerprint),
+      "Invalid target receipt.");
+    }
   }
   if (["ready", "upgrade"].includes(state.phase)) {
     check(kinds.every(kind => state.ids[kind]) && state.subdomain && state.fingerprint && state.supervisor,
@@ -118,13 +135,28 @@ function openStore(base, name, save) {
   const manifest = join(dir, "manifest.json");
   const lock = join(dir, "operation.lock");
   const signing = join(dir, "worker-secrets.json");
+  const targetsDir = join(dir, "targets");
   const access = (state, id = state.currentKey ?? state.names.key) =>
     join(dir, id === state.names.key ? "project.env" : id + ".env");
+  const targetFile = (projectId, environment) =>
+    join(targetsDir, `${projectId}__${environment}.env`);
+  function ensureStoreDir() {
+    for (const p of [parent, join(parent, "cloud"), dir]) {
+      if (existsSync(p)) check(lstatSync(p).isDirectory(), "A state directory is a file or symbolic link.");
+      else mkdirSync(p, { mode: 0o700 });
+    }
+  }
   return {
-    dir, signing, access,
-    read: () => existsSync(manifest) ? JSON.parse(requirePrivateFile(manifest)) : null,
+    dir, signing, access, targetFile,
+    read() {
+      if (!existsSync(manifest)) return null;
+      const state = JSON.parse(requirePrivateFile(manifest));
+      validate(state, name);
+      return state;
+    },
     save(state) {
       validate(state, name);
+      ensureStoreDir();
       const data = JSON.stringify(state, null, 2) + "\n";
       if (!existsSync(manifest)) privateWrite(manifest, data);
       else {
@@ -134,14 +166,33 @@ function openStore(base, name, save) {
       }
     },
     lock() {
+      ensureStoreDir();
       check(!existsSync(lock), "An operation is in progress. Inspect the deployment before clearing a stale operation.lock.");
       privateWrite(lock, String(process.pid));
     },
     unlock: () => unlinkSync(lock),
-    key(state, initialize, id = state.currentKey ?? state.names.key) {
+    key(state, initialize, id = state.currentKey ?? state.names.key, linkedKeyValue) {
+      if (initialize) ensureStoreDir();
       const file = access(state, id);
       const url = workerConfig(state).vars.CONTROL_PLANE_CALLBACK_URL;
       const prefix = `TASK_PLATFORM_API_URL=${url}\nTASK_PLATFORM_PROJECT_ID=${state.names.project}\nTASK_PLATFORM_ENV=production\nTASK_PLATFORM_API_KEY=`;
+      if (state.linked) {
+        if (initialize && !existsSync(file)) {
+          const val = linkedKeyValue ?? token();
+          privateWrite(file, prefix + val + "\n");
+        }
+        check(existsSync(file), "Restore the local linked credentials or run flaretask link again.");
+        const contents = requirePrivateFile(file);
+        const key = contents.slice(prefix.length).trim();
+        check(contents.startsWith(prefix) && /^[a-f0-9]{64}$/.test(key),
+          "Unexpected credential file. Run flaretask link to refresh local credentials.");
+        const fingerprint = sha(`linked:${key}:${state.account}:${state.nonce}`);
+        check(initialize || state.fingerprint === fingerprint,
+          "Credential fingerprint mismatch. Run flaretask link to refresh local credentials.");
+        state.fingerprint = fingerprint;
+        state.currentKey = id;
+        return key;
+      }
       if (initialize && !existsSync(signing)) privateWrite(signing, JSON.stringify({ JWT_SIGNING_SECRET: token() }));
       if (initialize && !existsSync(file)) privateWrite(file, prefix + token() + "\n");
       check(existsSync(file) && existsSync(signing), "Restore the original local credentials before continuing.");
@@ -161,7 +212,44 @@ function openStore(base, name, save) {
       }
       return key;
     },
+    targetKey(state, { projectId, environment, initialize = false, keyId, rawKey }) {
+      if (projectId === state.names.project && environment === "production") {
+        return this.key(state, initialize, state.currentKey ?? state.names.key, rawKey);
+      }
+      const targetId = `${projectId}:${environment}`;
+      const url = workerConfig(state).vars.CONTROL_PLANE_CALLBACK_URL;
+      const prefix = `TASK_PLATFORM_API_URL=${url}\nTASK_PLATFORM_PROJECT_ID=${projectId}\nTASK_PLATFORM_ENV=${environment}\nTASK_PLATFORM_API_KEY=`;
+      const file = targetFile(projectId, environment);
+      if (initialize && !existsSync(file)) {
+        if (!existsSync(targetsDir)) mkdirSync(targetsDir, { recursive: true, mode: 0o700 });
+        privateWrite(file, prefix + (rawKey ?? token()) + "\n");
+      }
+      check(existsSync(file), `No local credentials for ${projectId} (${environment}). Run deploy or link for this environment.`);
+      const contents = requirePrivateFile(file);
+      const key = contents.slice(prefix.length).trim();
+      check(contents.startsWith(prefix) && /^[a-f0-9]{64}$/.test(key), "Unexpected target credential file.");
+      const fingerprint = sha(`target:${projectId}:${environment}:${key}:${state.account}:${state.nonce}`);
+      const existing = state.targets?.[targetId];
+      if (!initialize) {
+        check(existing && existing.fingerprint === fingerprint, "Target credential fingerprint mismatch.");
+      } else {
+        state.targets ??= {};
+        state.targets[targetId] = {
+          projectId,
+          environment,
+          keyId: keyId ?? `key_${environment}_${randomBytes(6).toString("hex")}`,
+          fingerprint,
+        };
+      }
+      return key;
+    },
   };
+}
+
+// Project commands must check the same identity, private files and lock as the
+// lifecycle CLI. Never infer a deployment from a URL in release.json.
+export function productionStore(base) {
+  return openStore(base, "production", false);
 }
 
 function identity(state, kind, row) {
@@ -279,7 +367,20 @@ async function manageKey(opts, state, store, provider, log) {
   log("Move consumers to the new key, then use revoke-key --name " + state.name + " --apply --confirm revoke:" + old);
 }
 
-async function destroy(state, store, provider, { present, tags }, log) {
+async function verifiedProjectFiles(state, provider) {
+  const bucket = await provider.lookup("bucket");
+  check(bucket && identity(state, "bucket", bucket) === state.ids.bucket, "Bucket ownership changed during cleanup.");
+  const { bundles, hasSupervisor } = await provider.inspectProjectFiles();
+  const hash = await provider.supervisorHash();
+  check(hasSupervisor === Boolean(hash) && (!hash || [state.supervisor, state.uploading].includes(hash)),
+    "Supervisor changed during cleanup. Check this project's R2 bucket before retrying.");
+  return { bundles, hash };
+}
+
+async function destroy(state, store, provider, { present, tags }, log, removeProjectBundles) {
+  // Guided removal may delete the project's release archives. Verify the entire bucket
+  // before detaching a consumer or stopping a working deployment.
+  const reviewed = removeProjectBundles && present.has("bucket") ? await verifiedProjectFiles(state, provider) : null;
   state.phase = "destroying";
   store.save(state);
   if (present.has("queue")) {
@@ -293,7 +394,20 @@ async function destroy(state, store, provider, { present, tags }, log) {
     if (kind === "app" && !row) continue;
     check(row && identity(state, kind, row) === state.ids[kind], "Ownership changed during cleanup.");
     if (kind === "bucket") {
-      const hash = await provider.supervisorHash();
+      let hash;
+      if (reviewed) {
+        check(!await provider.lookup("worker"), "Worker removal still pending. Wait for Cloudflare and retry removal.");
+        const current = await verifiedProjectFiles(state, provider);
+        check(current.hash === reviewed.hash && current.bundles.size === reviewed.bundles.size &&
+          [...current.bundles].every(([key, metadata]) => reviewed.bundles.get(key) === metadata),
+        "Deployment files changed during cleanup. Inspect the R2 bucket before retrying.");
+        if (current.bundles.size) log("Removing " + current.bundles.size + " verified release archives.");
+        for (const key of current.bundles.keys()) await provider.removeBundle(key);
+        const remaining = await verifiedProjectFiles(state, provider);
+        check(!remaining.bundles.size && remaining.hash === reviewed.hash,
+          "Deployment files remain or changed during cleanup. Inspect the R2 bucket before retrying.");
+        hash = remaining.hash;
+      } else hash = await provider.supervisorHash();
       if (hash) {
         check([state.supervisor, state.uploading].includes(hash), "Refusing to remove an untracked Supervisor object.");
         await provider.removeSupervisor();
@@ -317,7 +431,7 @@ async function destroy(state, store, provider, { present, tags }, log) {
 }
 
 export async function runCloud(argv, options = {}) {
-  const opts = parse(argv);
+  const opts = parseCloudArgs(argv);
   const { command, name } = opts;
   const { base = root, env = process.env, log = console.log, providerFactory = cloudProvider, build = buildSupervisor } = options;
   if (!command) return log(usage);
@@ -338,18 +452,25 @@ export async function runCloud(argv, options = {}) {
     log("Saved a private deployment record in " + store.dir);
   }
   const saved = !!state;
-  check(!saved || opts.save || !(opts.cap || opts.image), "Saved plans cannot be overridden with --cap or --image.");
+  const updatingCap = command === "upgrade" && opts.cap !== undefined;
+  check(!saved || opts.save || !opts.image, "Saved plans cannot be overridden with --image.");
+  check(!saved || opts.save || !opts.cap || updatingCap, "Use upgrade --cap <n> --apply --confirm <slug> to change capacity on a saved plan.");
+  if (updatingCap) {
+    const nextCap = Number(opts.cap);
+    check(Number.isSafeInteger(nextCap) && nextCap > 0, "Use a positive integer for --cap.");
+  }
   state ??= proposed;
   validate(state, name);
+  const displayCap = updatingCap ? Number(opts.cap) : state.cap;
   log(`${name} / ${saved ? state.phase : "unsaved example"} / account ${state.account ? "…" + state.account.slice(-6) : "unbound"}`);
   log(`Worker ${state.names.worker}, D1 ${state.names.db}, R2 ${state.names.bucket}, Queue ${state.names.queue}`);
-  log(`Container ${state.names.app}, cap ${state.cap}, ${state.image ? "operator-owned pinned image" : "Docker build and push to " + state.names.repo}`);
+  log(`Container ${state.names.app}, cap ${displayCap}, ${state.image === managedImage ? "Cloudflare-managed Node.js 24" : state.image ? "operator-owned pinned image" : "Docker build and push to " + state.names.repo}`);
   if (state.currentKey) log("Current key ID " + state.currentKey + ", credential file " + store.access(state));
   for (const id of Object.keys(state.previousKeys)) log("Previous key awaiting revocation " + id);
   if (command === "plan") return;
   if (command === "doctor") {
     const bundle = await build(state);
-    log(`Local Worker configuration and Supervisor bundle OK (${bundle.byteLength} bytes). ${state.image ? "Check your pinned image." : "A local Docker engine is required for deployment."}`);
+    log(`Local Worker configuration and Supervisor bundle OK (${bundle.byteLength} bytes). ${state.image === managedImage ? "No Docker needed." : state.image ? "Check your pinned image." : "A local Docker engine is required for deployment."}`);
     if (!opts.remote) return log("Offline checks only. Use --remote to verify permissions and owned resources.");
   } else if (!opts.apply) {
     const action = { setup: "Create dedicated resources, apply migrations, seed credentials and deploy",
@@ -384,15 +505,24 @@ export async function runCloud(argv, options = {}) {
       if (state.phase === "ready") {
         const key = store.key(state, false);
         await provider.health(key);
-        if (opts.smoke) await provider.smoke(key, store.dir, log);
+        if (opts.smoke) {
+          const result = await provider.smoke(key, store.dir, log);
+          if (result?.output === 42 && result.runId) {
+            state.verifiedRunId = result.runId;
+            store.save(state);
+          }
+          return result;
+        }
         else log("Worker and authenticated read checks passed. Container execution still requires a smoke task.");
       } else log("Deployment phase is " + state.phase + ". No Worker readiness claim.");
       return;
     }
-    if (command === "destroy") return await destroy(state, store, provider, current, log);
+    if (command === "destroy") return await destroy(state, store, provider, current, log, options.removeProjectBundles === true);
     if (command.endsWith("-key")) return await manageKey(opts, state, store, provider, log);
-    const bundle = await build(state);
+    const bundle = await build(updatingCap ? { ...state, cap: Number(opts.cap) } : state);
+    if (updatingCap) state.cap = Number(opts.cap);
     state.phase = command;
+    delete state.verifiedRunId;
     store.save(state);
     await deploy(state, store, provider, bundle, log);
   } finally {

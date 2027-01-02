@@ -1,141 +1,113 @@
-# Execution pools and runners
+# Self-hosted servers & execution pools
 
-After a cloud deployment, FlareTask schedules tasks on Cloudflare. Published tasks use Cloudflare Containers by default. You can also connect your own machines. To run everything on your computer first, use the [local starter](./quickstart).
+> [!TIP] Most apps don’t need this page!
+> By default, FlareTask runs all your tasks inside **Cloudflare Containers** (`pool: "cloudflare"`) with zero servers to set up or maintain. Only read this guide if a specific task needs **a local GPU, FFmpeg/system binaries, or access to a private database inside your own VPC**.
 
-## Choose an execution pool
+Even when you run an agent on your own Linux server, **Cloudflare still handles all the queuing, Cron scheduling, retries, logs and Dashboard monitoring**—your server simply opens an outbound `wss://` connection (no inbound firewall ports required!) to pull assigned jobs.
 
-| Type | Example pool ID | Code source | Credentials |
+## 1. The three execution pool types
+
+| Pool type | Example `pool` ID | Where code comes from | Best for |
 | --- | --- | --- | --- |
-| Managed | `cloudflare` | Published archives | Started by the platform |
-| Self-hosted | `self-hosted:render` | Published archives | A dedicated runner ID and token |
-| Development | `dev:workbench` | Current project source | A nonproduction project API key with `runners:connect` or `*` |
+| **Managed** *(default)* | `"cloudflare"` | Published bundle in R2 | Everyday Node.js tasks—zero servers to manage |
+| **Managed I/O fast-lane** | `"worker"` *(or `machine: "io"`)* | Published bundle in R2 | High-concurrency I/O tasks (LLM API calls, emails, webhooks)—multiplexes up to 16 concurrent runs per Cloudflare Container |
+| **Self-hosted** | `"self-hosted:gpu"` | Published bundle in R2 | Tasks needing your own GPU, VPC access or custom binaries |
+| **Development** | `"dev:workbench"` | Live local source via `tsx` | Testing against a shared non-production environment from your laptop |
 
-## Run in Cloudflare Containers
-
-After [configuring managed execution](./deployment), omit `pool` when defining a task or schedule to use the default `cloudflare` pool. FlareTask starts or reuses a container and loads the published task bundle. No separate agent or server is required. To select Cloudflare for a single run, pass `poolOverride` when triggering the [report task](./quickstart).
+To route one task (or one specific run) to your own server pool, set `pool` on the task definition (plus optional hardware `requiredCaps`) or pass `poolOverride` when triggering:
 
 ```ts
-import { tasks } from "@flaretask/sdk"
+import { task } from "@flaretask/sdk"
 
-const run = await tasks.trigger(
-  "report.summary",
-  { rows: [2, 3] },
-  { poolOverride: "cloudflare" }
-)
+export const transcribeVideo = task({
+  id: "media.transcribe",
+  pool: "self-hosted:gpu",
+  requiredCaps: ["gpu", "ffmpeg"],
+  maxDuration: "30m",
+  async run(input: { videoUrl: string }) {
+    return { transcript: "..." }
+  },
+})
 ```
 
-In the [interactive diagram](/#how-it-works), switch between **Cloudflare** and **Self-hosted** to compare three simulated container slots with a pool of servers you can scale. This switch only changes the demo. Actual capacity depends on your deployment and concurrency settings.
+## 2. Register a self-hosted pool & runner in D1
 
-## Connect your own machines
-
-Self-hosted and development runners connect outbound. You do not need to open inbound ports. Each runner connects to `wss://<host>/v1/pools/<poolId>/connect`. The client adds `runnerId` and `token` query parameters. Redact query strings in proxies, error reporting and access logs. The control plane checks D1 authorization on connection and again when assigning work.
-
-## Register in D1
-
-These examples are for control plane operators. Check that the project, tenant and `dev` environment exist in the target D1 database. Replace `tenant_example`, `proj_example` and the pool IDs with your own values. Choose an unused runner ID.
-
-Generate separate high-entropy credentials for the Agent and development machine and store them in a secret manager. The command below prints only lowercase hexadecimal SHA-256 digests of the credentials injected into the shell.
+On your Cloudflare D1 control-plane database, register the pool and a hashed runner token (never store raw tokens in SQL). First compute the SHA-256 hex digest of a high-entropy `TASK_RUNNER_TOKEN`:
 
 ```sh
-node -e 'const c=require("node:crypto");for(const k of ["TASK_RUNNER_TOKEN","TASK_PLATFORM_DEV_TOKEN"]){const v=process.env[k];if(!v)throw Error(k);console.log(k,c.createHash("sha256").update(v).digest("hex"))}'
+node -e 'const c=require("node:crypto"),v=process.env.TASK_RUNNER_TOKEN;if(!v)throw Error("Set TASK_RUNNER_TOKEN");console.log(c.createHash("sha256").update(v).digest("hex"))'
 ```
 
-Replace `RUNNER_SHA256_HEX` and `DEV_SHA256_HEX` below with the corresponding digests. If you only need one type of runner, insert just its pool and credential. To reuse a registered pool, check that `allowed_projects_json` includes the project.
+Insert the pool and runner record into D1 (replacing `tenant_example`, `proj_example` and `RUNNER_SHA256_HEX`):
 
 ```sql
 INSERT INTO resource_pools
   (pool_id, tenant_id, kind, name, allowed_projects_json, created_at_ms)
 VALUES
-  ('self-hosted:render', 'tenant_example', 'self-hosted', 'Render',
-   '["proj_example"]', unixepoch() * 1000),
-  ('dev:workbench', 'tenant_example', 'dev', 'Workbench',
+  ('self-hosted:gpu', 'tenant_example', 'self-hosted', 'GPU Pool',
    '["proj_example"]', unixepoch() * 1000);
 
 INSERT INTO runners
   (runner_id, pool_id, tenant_id, runner_kind, token_hash,
    arch, capabilities_json, status, created_at_ms)
 VALUES
-  ('render-01', 'self-hosted:render', 'tenant_example', 'self-hosted',
-   'RUNNER_SHA256_HEX', 'linux/amd64', '[]', 'active', unixepoch() * 1000);
-
-INSERT INTO api_keys
-  (key_id, tenant_id, project_id, environment, key_hash,
-   scopes_json, status, created_at_ms)
-VALUES
-  ('workbench-dev', 'tenant_example', 'proj_example', 'dev',
-   'DEV_SHA256_HEX', '["runners:connect"]', 'active', unixepoch() * 1000);
+  ('gpu-node-01', 'self-hosted:gpu', 'tenant_example', 'self-hosted',
+   'RUNNER_SHA256_HEX', 'linux/amd64', '["gpu","ffmpeg"]', 'active', unixepoch() * 1000);
 ```
 
-Self-hosted tokens are bound to the runner, tenant and pool. Development runners generate their own runner IDs. Their project and environment come from `api_keys`, so they need no permanent `runners` record. A key restricted to `runners:connect` cannot list, trigger or cancel runs through the project API. Handle the development credential as a sensitive project key for that environment.
+## 3. Start `@flaretask/agent` on your server
 
-## Start the self-hosted Agent
-
-On the runner host, install [@flaretask/agent](https://www.npmjs.com/package/@flaretask/agent) in a dedicated Node.js project. Use a secret manager to inject the original `TASK_RUNNER_TOKEN` when starting the Agent. For persistent deployments, supervise the process and arrange for a restart after disconnection.
+On your Linux host (with Node.js 24 / minimum `22.19.0`), install [`@flaretask/agent`](https://www.npmjs.com/package/@flaretask/agent) and start it under `systemd` or your process manager:
 
 ```sh
 npm install @flaretask/agent
 ```
 
 ```sh
-export TASK_POOL_WS_URL=wss://tasks.example.com/v1/pools/self-hosted:render/connect
-export TASK_RUNNER_ID=render-01
-export TASK_RUNNER_SLOTS=2
-export TASK_RUNNER_MODE=process
-npm exec -- flaretask-agent start
+export TASK_POOL_WS_URL="wss://api.example.com/v1/pools/self-hosted:gpu/connect"
+export TASK_RUNNER_ID="gpu-node-01"
+export TASK_RUNNER_SLOTS=4
+export TASK_RUNNER_CAPS="gpu,ffmpeg"
+npx flaretask-agent start
 ```
 
-- The entry point starts automatically only when `TASK_POOL_WS_URL`, `TASK_RUNNER_ID` and `TASK_RUNNER_TOKEN` are all present.
-- `TASK_CONTROL_PLANE_URL` overrides the HTTP callback base. By default the Agent uses the WebSocket origin with `https` in place of `wss`.
-- `TASK_RUNNER_SLOTS` defaults to 4 and accepts integers from 1 to 1024. Size it according to host memory and per-attempt resource use.
-- `TASK_RUNNER_CAPS` accepts comma-separated capability labels. Task dispatch does not yet propagate capability requirements throughout the system. Use separate pools for hardware isolation.
-- `TASK_RUNNER_MODE` defaults to `process`. Attempts currently run in Node.js child processes. The `docker` branch includes container cleanup logic but does not guarantee sandboxed execution. Run only trusted code.
+### Optional: Hardened Docker sandbox mode
 
-## Add or remove servers
-
-Your app targets a pool such as `self-hosted:render`. FlareTask coordinates its work on Cloudflare. The app does not need the address of any individual machine. Explore the [interactive server demo](/#how-it-works).
-
-- **Add capacity.** Register a new runner in the same pool with a unique ID and token. Start the Agent on that machine. As it reports free slots, the pool assigns queued tasks. The Agent downloads the published bundles for those tasks. You can reuse the same [release](./deployment).
-- **Remove capacity.** Check that the Agent is idle before stopping it. If tasks arrive continuously, pause submissions first. Disconnecting a busy Agent can interrupt work, and retryable runs can execute again. For permanent removal, revoke the runner credential.
-- **Leave a pool empty.** Queued work waits for a compatible runner to connect. FlareTask does not move it to a different pool automatically.
-
-The demo models one slot per server and waits for active tasks before removing a server. In a real installation you manage the hosts and Agent lifecycle. The control plane runs the queues, timers and retry logic. For workloads that do not need your own hosts, use the managed `cloudflare` pool.
-
-## Start a development runner
-
-Install the [full CLI](./cli) in your task project. Inject `TASK_PLATFORM_DEV_TOKEN` through your secret manager. The project and environment must match the D1 record. Both `prod` and `production` are rejected.
+By default, `@flaretask/agent` executes each attempt in an isolated Node.js child process with process-tree termination and automatic LRU bundle cache eviction. For multi-tenant or stricter OS isolation on Linux hosts, enable **hardened Docker mode** with a SHA-256 digest-pinned base image:
 
 ```sh
-export TASK_PLATFORM_WS_URL=wss://tasks.example.com/v1/pools/dev:workbench/connect
-export TASK_PLATFORM_PROJECT_ID=proj_example
-export TASK_PLATFORM_ENV=dev
-npm exec -- flaretask dev --pull
+export TASK_RUNNER_EXECUTION_MODE="docker"
+export TASK_RUNNER_DOCKER_IMAGE="ghcr.io/flaretask/node24-slim@sha256:<64-char-digest>"
+npx flaretask-agent start
 ```
 
-Publish a release containing the task ID in that environment first. Use a server SDK configured for the same environment and select the development pool by its full ID.
+In Docker mode, every attempt runs with `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--memory`/`--cpus`/`--pids-limit`, read-only `/cache:ro` bundle mounts, zero host `docker.sock` mount, and secrets delivered strictly via stdin (never visible in `docker inspect` or process args).
 
-```ts
-import { tasks } from "@flaretask/sdk"
+- **Secure WebSocket handshake**: `@flaretask/agent` sends `TASK_RUNNER_TOKEN` over RFC 6455 `Sec-WebSocket-Protocol` (never in the URL query string) so credentials never appear in proxy or access logs.
+- **Automatic reconnection without dropping active work**: If the WebSocket connection blips briefly, `@flaretask/agent` reconnects automatically in the background while active child tasks keep running, and flushes any buffered completions as soon as it re-registers!
+- **Capability matching**: Only runners whose `TASK_RUNNER_CAPS` (and D1 `capabilities_json`) include all labels in a task’s `requiredCaps` receive that task.
+- **Scaling up or down**: Start additional registered runners in the same `self-hosted:gpu` pool to scale horizontally. If all servers are offline, runs wait safely in `queued` on Cloudflare until a runner reconnects (try dragging server count down to `0` and back up in the [interactive diagram](/#how-it-works)).
 
-await tasks.trigger("receipt.render", { orderId: "order-42" }, {
-  poolOverride: "dev:workbench",
-})
+## 4. Connect a remote development runner (`flaretask dev --pull`)
+
+For everyday development, `npm run dev` runs everything locally offline. If a team wants to connect a laptop directly to a shared **non-production** (`dev` or `staging`—`prod` / `production` are blocked) cloud environment:
+
+```sh
+export TASK_PLATFORM_WS_URL="wss://api.example.com/v1/pools/dev:workbench/connect"
+export TASK_PLATFORM_PROJECT_ID="proj_example"
+export TASK_PLATFORM_ENV="dev"
+npx flaretask dev --pull
 ```
 
-Each attempt starts a fresh process using `tsx` to read the current source. The process inherits local environment variables, so use a dedicated development environment. The control plane withholds managed secrets from `dev:*` pools. The local `npm run start:local` fixture bypasses runner authentication. Leave `LOCAL_RUNNER_AUTH_BYPASS` unset on remote Workers.
+*(Requires a registered `dev:*` pool in D1 and a non-production API key with `runners:connect` passed via `TASK_PLATFORM_DEV_TOKEN`. Managed cloud secrets are never sent to `dev:*` pools.)*
 
-## Revoke access
+## 5. Revoke a runner immediately
 
-Use an API key from an authorized project in the same tenant with `runners:revoke` or `*` permission.
+If a server is decommissioned or its token is rotated, revoke it via an API key with `runners:revoke` or `*`:
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/pools/self-hosted:render/runners/render-01/revoke"
+  "$TASK_PLATFORM_API_URL/v1/pools/self-hosted:gpu/runners/gpu-node-01/revoke"
 ```
 
-Revocation marks the D1 runner record `revoked` and attempts to close its live sockets. `kickedSockets` counts matching connections and may be zero for an offline runner. For a development machine, stop its process and disable the corresponding API key in D1. The next authorization check will reject that credential.
-
-```sql
-UPDATE api_keys SET status = 'revoked'
-WHERE key_id = 'workbench-dev' AND tenant_id = 'tenant_example'
-  AND project_id = 'proj_example' AND environment = 'dev';
-```
+The control plane marks `gpu-node-01` as `revoked` in D1 and immediately kicks any live WebSocket connections.

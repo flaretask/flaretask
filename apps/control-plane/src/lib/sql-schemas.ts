@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS runs (
   release_id TEXT NOT NULL,
   pool TEXT NOT NULL,
   runtime_profile TEXT NOT NULL,
+  machine_preset TEXT NOT NULL DEFAULT 'basic',
+  required_caps_json TEXT NOT NULL DEFAULT '[]',
   queue_name TEXT,
   queue_concurrency_limit INTEGER,
   concurrency_key TEXT,
@@ -147,6 +149,8 @@ CREATE TABLE IF NOT EXISTS schedules (
   task_id TEXT NOT NULL,
   pool TEXT NOT NULL,
   runtime_profile TEXT NOT NULL,
+  machine_preset TEXT NOT NULL DEFAULT 'basic',
+  required_caps_json TEXT NOT NULL DEFAULT '[]',
   queue_name TEXT,
   queue_concurrency_limit INTEGER,
   bundles_json TEXT,
@@ -194,6 +198,8 @@ CREATE INDEX IF NOT EXISTS idx_outbox_pending
 `;
 
 const QUEUE_AND_RETRY_COLUMNS = {
+  machine_preset: "TEXT NOT NULL DEFAULT 'basic'",
+  required_caps_json: "TEXT NOT NULL DEFAULT '[]'",
   queue_name: "TEXT",
   queue_concurrency_limit: "INTEGER",
   retry_backoff: "TEXT NOT NULL DEFAULT 'exponential'",

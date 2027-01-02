@@ -1,74 +1,76 @@
-# Project configuration and bundling
+# Project configuration (`task.config.ts`)
 
-Use `task.config.ts` in your project root to declare task directories, additional files and external dependencies. Check the generated manifest before deploying to verify the actual execution settings.
+Most projects don’t need a config file at all—by default, FlareTask automatically discovers every task exported inside `workers/` (or `src/trigger/` if `workers/` doesn’t exist).
 
-## Minimal configuration
+Add an optional **`task.config.ts`** at your project root whenever you want to:
+- Store tasks in custom folders (like `./src/jobs` inside a Next.js app),
+- Set **project-wide defaults** for `maxDuration`, `retries`, `machine` or `pool` across all tasks, or
+- Bundle extra template/font files (`includeFiles`) and native Node.js packages (`external`, like `sharp`).
+
+## 1. Example `task.config.ts`
 
 ```ts
 import { defineConfig } from "@flaretask/sdk"
 
 export default defineConfig({
+  // Where to scan for task(), schemaTask(), workflow() and schedules.task()
   dirs: ["./src/jobs", "./src/schedules"],
+
+  // Project-wide defaults applied to any task that doesn't override them
+  maxDuration: "10m",
+  machine: "basic",
+  retries: {
+    default: {
+      maxAttempts: 3,
+      initialDelayMs: 2000,
+    },
+  },
+
+  // Optional: only needed if tasks read static local files or native C++ add-ons
   build: {
-    includeFiles: ["templates/receipt.html"],
+    includeFiles: ["templates/invoice.html"],
     external: ["sharp"],
   },
 })
 ```
 
-This example assumes both directories and the template exist and that the build machine has `sharp` installed. Omit `build` if your project needs neither native modules nor extra files.
+*(Omit `build` entirely if your tasks use pure JavaScript/TypeScript npm packages—esbuild bundles those automatically!)*
 
-The CLI looks for `task.config.ts`, `.mts`, `.mjs`, `.js` and `.json` in that order and uses the first matching file. For scripts, it first looks for the default export and then a named `config` export. Loading a script runs its top-level code. Keep network requests and database operations out of that code.
+## 2. All configuration fields & precedence
 
-## Fields and precedence
+Individual settings written directly on a [`task({ ... })`](./tasks) always win over `task.config.ts` defaults:
 
-| Field | Behavior |
+| Field | Default & behavior |
 | --- | --- |
-| `project` | Project ID in the manifest. `TASK_PLATFORM_PROJECT_ID` takes precedence |
-| `dirs` | Task directories relative to the project root. Discovery prefers `workers`, then `src/trigger` |
-| `build.includeFiles` | Explicit project files to copy with their relative paths intact. Globs are currently unsupported and missing files are skipped |
-| `build.external` | Packages to import at runtime. The builder copies installed packages and resolvable dependencies into the dependency bundle |
-| `runtime`, `machine`, `pool` | The builder prefers task metadata. SDK task definitions usually populate these fields even when you omit them |
-| `maxDuration`, `retries.default`, `retries.enabledInDev` | The config loader accepts these fields, but the current builder does not apply them across all tasks |
+| `dirs` | Array of folders relative to your project root. When omitted, FlareTask checks `./workers`, then `./src/trigger` |
+| `maxDuration` | Project-wide default attempt timeout (e.g. `"5m"`, `"15m"`). Overridden by `maxDuration` on an individual task |
+| `retries.default` | Project-wide default retry policy (`maxAttempts`, `backoff`, `initialDelayMs`, `factor`, `maxDelayMs`, `randomize`) |
+| `machine` | Default memory/concurrency tier (`"io"` for 16x I/O multiplexing per container, `"lite"`, `"basic"` *(default)*, or `"standard-1"`..`"standard-4"`), configuring worker V8 heap limits |
+| `pool` | Default execution pool (`"cloudflare"` by default, or `"self-hosted:<name>"`) |
+| `runtime` | Default runtime profile (`"node24-slim"` in guided deployments) |
+| `project` | Optional project ID label in `manifest.json` (`TASK_PLATFORM_PROJECT_ID` overrides when set) |
+| `build.includeFiles` | Exact relative file paths copied alongside your bundled code (globs are not expanded; missing paths are skipped) |
+| `build.external` | Packages kept unbundled and copied into `node_modules` inside the dependency archive at runtime |
 
-Set the pool, timeout and retry policy directly on the [task definition](./tasks). Supported runtime labels are `node22-slim`, `node22-media` and `node22-browser`. Machine labels are `lite`, `basic` and `standard-1` through `standard-4`. The labels alone do not install browsers or media tools or resize your containers.
+## 3. How task discovery works
 
-```ts
-import { task } from "@flaretask/sdk"
+When you run `npm run deploy` (or `npx flaretask scan`), the scanner walks `.ts`, `.tsx`, `.mts`, `.js` and `.mjs` files inside your configured `dirs` (automatically skipping `node_modules`, `__tests__`, `*.test.*`, `*.spec.*` and `*.d.ts`) and resolves TypeScript `tsconfig.json` `extends`, `baseUrl`, `paths` aliases, and monorepo workspace packages automatically.
 
-export const renderReceipt = task({
-  id: "receipt.render",
-  pool: "self-hosted:render",
-  maxDuration: "10m",
-  retry: { maxAttempts: 2, initialDelayMs: 2000 },
-  async run(input: { orderId: string }) {
-    return { orderId: input.orderId }
-  },
-})
-```
+Keep three simple rules in mind so every task is discovered cleanly:
+1. **Export tasks directly at the top level** (`export const sendMail = task({ id: "mail.send", ... })`) using a plain string literal `id`.
+2. **Don’t import Next.js request-only modules** (`next/headers`, `next/cookies`, `next/navigation`, `next/cache`) inside task files or shared helpers imported by tasks—the scanner catches these early and tells you which import to decouple.
+3. **Keep top-level module code side-effect-free.** Both `task.config.ts` and your bundled task entry point are imported in a child process during `flaretask build` to verify metadata (without running `run()`). Put database queries and network calls inside `run()`.
 
-## Task discovery
+## 4. Native packages (`build.external`) & previewing builds
 
-The scanner walks `.ts`, `.tsx`, `.mts`, `.js` and `.mjs` files. It skips `node_modules`, `__tests__`, `.d.ts`, test files and spec files. Export the result of `task()`, `schemaTask()`, [`workflow()`](./workflows) or `schedules.task()` directly and use unique string literal IDs. Dynamically composed IDs and renamed factory functions may escape static discovery.
+Pure JS/TS packages (like `zod`, `openai`, `resend`, `drizzle-orm`) need zero configuration—esbuild bundles them right into your code archive.
 
-The scan follows local imports through relative paths and `paths` in `tsconfig.json`. Avoid `next/headers`, `next/cookies`, `next/navigation` and `next/cache` in task code. Extract the required data from the web request and pass it as task input.
-
-## Inspect the build
+Only list a package in `build.external` when it loads **native binaries or dynamic runtime files** (such as `sharp` or `@resvg/resvg-js`). You can inspect the exact output archives anytime before deploying:
 
 ```sh
-flaretask scan
-flaretask build --out ./build-preview
+npx flaretask scan
+npx flaretask build --out ./build-preview
 ```
 
-- `manifest.json` lists tasks, queues, timeouts, retries, schedules and bundle digests. Check each task's `pool`, `timeoutSec` and `retry`.
-- `code-stage/entry.mjs` is the Node.js 22 ESM entry point. Extra files appear alongside it at their original relative paths.
-- `deps-stage/node_modules` contains external dependencies. Check `deps-meta.json` for copied packages, including optional dependencies.
-- `code-*.tar.gz` and `deps-*.tar.gz` use FlareTask's gzip-compressed archive format. Inspect the staging directories to see individual files.
-
-Use a fresh output directory for each build to keep stale files out of the archives. A child process imports the entry point and reads task metadata with a 30-second timeout. The check does not execute task bodies.
-
-## Cache keys and native dependencies
-
-`codeHash` covers discovered source, configuration and existing extra files. `depsHash` uses the Node.js major version and the first matching file in the project root, in order of precedence from `pnpm-lock.yaml` to `package-lock.json`, `yarn.lock`, `bun.lockb` and `package.json`. The two hashes form `taskContentHash`. When the workspace lockfile lives outside the task project, check that dependency changes affect the hash.
-
-The current builder puts the same dependency archive in the `linux/amd64` and `linux/arm64` entries. For native modules such as `sharp`, install and build on a machine matching the target CPU, OS and libc, then exercise the module on the target runner. If each architecture needs a different binary, build separately and restrict the execution pools. The two manifest entries alone provide no compatibility guarantee.
+> [!NOTE] Native packages, pnpm & cross-OS Linux builds
+> Cloudflare Containers run on **Linux (`linux/amd64`)**. FlareTask automatically detects `.node` native addons, traces transitive packages across both npm and **pnpm `.pnpm` stores**, and hashes exact esbuild `metafile` inputs so edits in shared monorepo libraries always trigger a fresh release. When deploying from Windows or macOS with packages like `sharp`, FlareTask automatically stages and caches the matching Linux optional dependency packages into `.flaretask/cache/linux-deps` before uploading standard POSIX `.tar.gz` archives (automatically switching to R2 Multipart Upload for bundles above `16 MiB`, up to `512 MiB`).

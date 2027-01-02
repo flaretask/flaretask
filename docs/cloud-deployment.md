@@ -1,5 +1,11 @@
 # Deploy FlareTask to your Cloudflare account
 
+**First time here?** In a new starter with a `dashboard` script, run `npm run deploy` and follow the [guided deployment](../apps/website/content/en/deploy.md). It uses a Cloudflare-managed Node.js 24 image. No Docker or checkout is needed. Reuse the same folder for updates. A private backup of `.flaretask/.local-data/cloud/production/` holds your deployment and project keys.
+
+This page covers manual installations and operator controls. In a guided starter, use `npm run cloud --` with the same management commands and `--name production`. For instance, `npm run cloud -- doctor --name production --remote` checks the deployment. For disposable trials, `npm run remove` verifies ownership before removing the deployment and its task archives. It asks for explicit confirmation and refuses unexpected files. The manual destroy operation below requires a separately emptied bucket.
+
+## Manual installation from source
+
 Run the lifecycle commands from the root of a trusted FlareTask source checkout. Each saved plan creates an independent production control plane and one project. The managed task runs in Cloudflare Containers. You need a deployment machine for setup and upgrades, with no always-on server of your own.
 
 The [preview checks](preview-checks.md) cover a real deployment using a prebuilt image. The automated lifecycle tests use simulated Cloudflare responses, local SQLite and the real release builder. Verify your account with a disposable deployment and the managed smoke test before serving traffic. Cloudflare can bill for provisioning, builds, storage, execution and requests.
@@ -32,7 +38,9 @@ npm run cloud -- plan --name demo
 
 Use a 3–22 character lowercase name starting with a letter and ending in a letter or digit. Digits and single hyphens are allowed. The generated prefix includes a random 12-character suffix. The manifest at `.local-data/cloud/demo/manifest.json` records the account, resource names and lifecycle phase. The CLI refuses to replace an existing plan. To change the initial settings, choose a new name.
 
-The default cap of one limits admission through FlareTask's managed capacity coordinator. It is neither a billing ceiling nor a Cloudflare quota. The generated Wrangler configuration uses `scheduling_policy: "durable_object"` and the `node22_slim` named image. It omits the incompatible top-level `max_instances` setting.
+The default cap of one limits admission through FlareTask's managed capacity coordinator. Cloudflare quotas and billing still apply. The generated Wrangler configuration uses `scheduling_policy: "durable_object"` and by default the `node22_slim` named image. It omits the incompatible top-level `max_instances` setting.
+
+To skip Docker, add `--image cloudflare/debian-trixie` when saving a plan. This selects the [Cloudflare-managed Node.js 24 image](https://developers.cloudflare.com/containers/guides/image-management/) without uploading registry tags. Verify any native dependencies against that runtime. The guided path selects this image automatically.
 
 To reuse an operator-maintained image instead of building one, supply `--image` when saving the plan. Replace the placeholders with a digest-pinned image in the same account. It must support the Node 22 runtime and Supervisor bootstrap used by `apps/runtime-supervisor/Dockerfile.managed-node22`. The lifecycle CLI never deletes that image. Keep a tag pointing at the pinned digest for the lifetime of the deployment. During a live test, an untagged manifest was readable and passed image preparation, but a cold Container could not start it. A tagged copy of the same digest in the test repository ran successfully.
 
@@ -113,7 +121,7 @@ Upgrade reuses the resource identities, applies pending D1 migrations, updates t
 | Interrupted setup, upgrade or rotation | Run `doctor --remote` and inspect the saved phase. Retry the same confirmed command. Completed steps have receipts. A pending rotation reuses its credential file. |
 | Existing name, missing ID, unrecognized tag or changed object | Stop. Check the account and original manifest. An interrupted request can create a resource before a receipt is saved. Reconcile it manually. Never alter receipts to adopt a resource. |
 | Stale `operation.lock` | Check the recorded process, other operators and CI. Remove the local lock only after confirming the operation has ended. The lock cannot coordinate separate machines. |
-| Lost credentials or manifest | Restore the complete protected backup. A new plan creates a separate deployment. |
+| Lost credentials or manifest | Run `npx flaretask link` in your project to discover the existing Worker/D1/R2/Queue installation from Cloudflare and issue a fresh scoped project key without rotating `JWT_SIGNING_SECRET` or breaking live keys (or restore your protected backup). |
 
 ## Destroy an installation
 

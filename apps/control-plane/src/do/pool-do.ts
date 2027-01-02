@@ -46,10 +46,43 @@ type RunnerRow = {
   last_seen_ms: number;
 };
 
+function decodeBase64UrlString(b64url: string): string | null {
+  try {
+    const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64url.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function extractWebSocketCredential(request: Request, url: URL): { token: string | null; negotiatedProtocol: string | null } {
+  const authHeader = request.headers.get("authorization");
+  if (authHeader?.startsWith("Bearer ")) {
+    const bearer = authHeader.slice("Bearer ".length).trim();
+    if (bearer) return { token: bearer, negotiatedProtocol: null };
+  }
+  const rawProtocols = request.headers.get("sec-websocket-protocol");
+  if (rawProtocols) {
+    const parts = rawProtocols.split(",").map((p) => p.trim()).filter(Boolean);
+    const hasV2 = parts.includes("flaretask.v2");
+    const authProto = parts.find((p) => p.startsWith("flaretask-auth."));
+    if (authProto) {
+      const decoded = decodeBase64UrlString(authProto.slice("flaretask-auth.".length));
+      if (decoded) {
+        return { token: decoded, negotiatedProtocol: hasV2 ? "flaretask.v2" : authProto };
+      }
+    }
+  }
+  return { token: url.searchParams.get("token"), negotiatedProtocol: null };
+}
 /**
  * PoolDO (v0.2):
  * One DO per self-hosted (or dev) resource pool.
  * - Uses WebSocket Hibernation API (0 idle duration cost; 1 Agent = 1 WSS).
+ * - Supports header / RFC 6455 subprotocol authentication (avoiding secret tokens in URL query strings).
  * - Supports multi-project fair scheduling across shared GPU/VPS pools.
  * - Aggregates batched heartbeats per SchedulerDO.
  * - Waits for SchedulerDO durable commit before acknowledging `complete` and freeing slots.
@@ -111,8 +144,8 @@ export class PoolDO {
 
     // 1. WebSocket upgrade for Self-Hosted Agent or `cli dev` Pull Runner
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
-      const runnerId = url.searchParams.get("runnerId");
-      const token = url.searchParams.get("token");
+      const runnerId = url.searchParams.get("runnerId") ?? request.headers.get("x-runner-id");
+      const { token, negotiatedProtocol } = extractWebSocketCredential(request, url);
       const pool = /^\/v1\/pools\/([^/]+)\/connect$/.exec(url.pathname);
       if (!pool || !runnerId || runnerId.length > 128 || (!token && !bypassLocalRunnerAuth(this.env))) {
         return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -135,7 +168,8 @@ export class PoolDO {
       // Tag the hibernated socket with runnerId so revocation/dispatch can target it after wakeup
       this.ctx.acceptWebSocket(server, [`runner:${runnerId}`]);
       server.serializeAttachment(identity);
-      return new Response(null, { status: 101, webSocket: client });
+      const upgradeHeaders = negotiatedProtocol ? { "sec-websocket-protocol": negotiatedProtocol } : undefined;
+      return new Response(null, { status: 101, webSocket: client, ...(upgradeHeaders ? { headers: upgradeHeaders } : {}) });
     }
 
     // 2. Receive demand ticket from SchedulerDO
@@ -290,6 +324,18 @@ export class PoolDO {
           msg.devScope?.projectId ?? null,
           msg.devScope?.environment ?? null,
           now
+        );
+
+        // Clean up stale offline runners & orphaned draining slot assignments older than 24h
+        const staleCutoff = now - 86_400_000;
+        this.ctx.storage.sql.exec(
+          "DELETE FROM slot_assignments WHERE state = 'draining' AND assigned_at_ms < ?",
+          staleCutoff
+        );
+        this.ctx.storage.sql.exec(
+          "DELETE FROM runners WHERE status = 'offline' AND last_seen_ms < ? AND runner_id != ?",
+          staleCutoff,
+          msg.runnerId
         );
 
         this.setReportedCapacity(msg.runnerId, msg.sessionId, msg.totalSlots, now);
@@ -558,16 +604,19 @@ export class PoolDO {
       const identity = socket.deserializeAttachment() as RunnerIdentity;
       const runnerCaps = new Set(JSON.parse(runner.capabilities_json) as string[]);
 
+      const skippedTickets = new Set<string>();
       while (socket.readyState === WebSocket.OPEN && this.ctx.storage.sql.exec(
         "SELECT 1 FROM runners WHERE runner_id = ? AND session_id = ? AND status = 'online' AND free_slots > 0",
         runner.runner_id, runner.session_id
       ).toArray().length > 0) {
-        const demand = this.pickNextFairDemand(runner, runnerCaps);
+        const demand = this.pickNextFairDemand(runner, runnerCaps, skippedTickets);
         if (!demand) break;
 
-        // Reserve demand & request authoritative lease from SchedulerDO
-        this.ctx.storage.sql.exec(`DELETE FROM demands WHERE ticket_id = ?`, demand.ticket_id);
-        if (!(await this.authorize(identity, demand)) || socket.readyState !== WebSocket.OPEN) break;
+        if (!(await this.authorize(identity, demand))) {
+          skippedTickets.add(demand.ticket_id);
+          continue;
+        }
+        if (socket.readyState !== WebSocket.OPEN) break;
 
         const slotId = `${runner.runner_id}:slot:${crypto.randomUUID().slice(0, 8)}`;
         const sched = this.getSchedulerStub(demand.project_id, demand.environment, demand.shard_id);
@@ -584,8 +633,19 @@ export class PoolDO {
         });
 
         if (!grantRes.ok) {
-          continue; // Run already cancelled or leased elsewhere
+          const errBody = await grantRes.json<{ error?: string }>().catch(() => null);
+          if (grantRes.status === 409 && errBody?.error === "CONCURRENCY_LIMIT_REACHED") {
+            // Keep ticket in demands so it dispatches immediately when concurrency unblocks,
+            // while allowing this runner to serve other unblocked demands right now!
+            skippedTickets.add(demand.ticket_id);
+            continue;
+          }
+          // Run already cancelled, deleted, or leased elsewhere -> discard obsolete ticket
+          this.ctx.storage.sql.exec(`DELETE FROM demands WHERE ticket_id = ?`, demand.ticket_id);
+          continue;
         }
+
+        this.ctx.storage.sql.exec(`DELETE FROM demands WHERE ticket_id = ?`, demand.ticket_id);
 
         const { executePayload } = (await grantRes.json()) as { executePayload: ExecutePayload };
         if (socket.readyState !== WebSocket.OPEN) break;
@@ -625,7 +685,11 @@ export class PoolDO {
     }
   }
 
-  private pickNextFairDemand(runner: RunnerRow, runnerCaps: Set<string>): DemandRow | null {
+  private pickNextFairDemand(
+    runner: RunnerRow,
+    runnerCaps: Set<string>,
+    skippedTickets?: Set<string>
+  ): DemandRow | null {
     const candidates = this.ctx.storage.sql
       .exec<DemandRow>(
         `SELECT d.*
@@ -637,6 +701,7 @@ export class PoolDO {
       .toArray();
 
     for (const d of candidates) {
+      if (skippedTickets?.has(d.ticket_id)) continue;
       // Dev runners ONLY receive demands matching their exact non-prod project+env scope
       if (runner.runner_kind === "dev") {
         if (d.project_id !== runner.dev_project_id || d.environment !== runner.dev_environment) {

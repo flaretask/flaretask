@@ -1,110 +1,149 @@
-# 执行上下文与重试
+# 日志、文件与失败重试
 
-每次执行尝试都有自己的 `ctx`。用它记录日志、响应取消、保存步骤结果和上传文件，再根据错误类型决定重试一个操作还是整次任务。
+每个任务的 `run(input, ctx)` 都会收到上下文对象 `ctx`。靠它就能搞定四件日常最常用的事：**打印实时滚动日志、保存生成的 PDF/CSV 文件、响应取消指令，以及精细控制失败重试**。
 
-## 读取上下文
-
-| 成员 | 含义 |
-| --- | --- |
-| `runId` | 本次运行的稳定标识，重试时保持不变 |
-| `attemptId`、`attemptNumber` | 本次尝试的唯一标识和从 1 开始的序号 |
-| `maxAttempts` | 本次运行允许的尝试总数，含第一次 |
-| `releaseId` | 运行绑定的发布版本 |
-| `idempotencyKey` | 触发时提供或由平台生成的幂等键，重试时保持不变 |
-| `parentRunId` | 类型为可选字符串，当前执行器可能省略。需确认时查询运行详情 |
-| `signal` | `AbortSignal`，可传给支持取消的 I/O 操作 |
-| `logger` | `debug`、`info`、`warn`、`error`，均接受消息和可选的元数据对象 |
-| `step.run(key, fn)` | 保存步骤结果，在同一次运行的重试中[复用检查点](./workflows) |
-| `artifacts.upload(name, data, options?)` | 上传字符串、`Buffer` 或 `Uint8Array`。可用 `contentType` 指定媒体类型 |
+## 1. 打印实时日志与上传生成的文件（`ctx`）
 
 ```ts
 import { logger, task } from "@flaretask/sdk"
 
-export const saveRows = task({
-  id: "report.save",
+export const exportCsv = task({
+  id: "report.export-csv",
   async run({ rows }: { rows: number[] }, ctx) {
+    ctx.logger.info("开始生成 CSV 报表", { count: rows.length, attempt: ctx.attemptNumber })
+
+    // 把 ctx.signal 传给 fetch() 或在耗时循环前检查，用户在控制台点「取消」时就能立即停下
     ctx.signal.throwIfAborted()
-    const file = await ctx.artifacts.upload("rows.json", JSON.stringify(rows), {
-      contentType: "application/json",
+
+    const csv = "序号,数值\n" + rows.map((v, i) => `${i + 1},${v}`).join("\n")
+    const file = await ctx.artifacts.upload("report.csv", csv, {
+      contentType: "text/csv",
     })
-    logger.info("Saved rows", { count: rows.length, bytes: file.sizeBytes })
-    return { fileId: file.id, sha256: file.sha256 }
+
+    // 直接用全局导入的 logger 也会自动关联到当前这次任务运行！
+    logger.info("CSV 文件已保存", { fileId: file.id, bytes: file.sizeBytes })
+    return { fileId: file.id, sizeBytes: file.sizeBytes }
   },
 })
 ```
 
-文件元数据包括 `id`、`r2Key`、`sha256`、`sizeBytes` 和 `contentType`。同次尝试内使用不同的文件名，优先使用英文字母、数字、点、下划线与连字符。控制面会将其他字符换成下划线。
+### `ctx` 常用属性与方法速查
 
-全局 `logger` 在任务内会自动关联运行和尝试，任务外则写入控制台。当前托管执行器和自有执行器在尝试结束时批量上报，最多取前 500 条。日志只记录排查所需的字段，避免打印密钥、签名 URL 或完整请求。
+| 属性或方法 | 作用说明 |
+| --- | --- |
+| `ctx.logger` | `.info()`、`.warn()`、`.error()`、`.debug(消息, 附加对象?)`——运行期间每 **2.5 秒**实时推送到控制台（单次尝试最多保留 **5,000 行**） |
+| `ctx.artifacts.upload(文件名, 内容, 选项?)` | 把字符串、`Buffer` 或二进制文件存入 R2，跑完后直接在控制台的**产物（Artifacts）**页点击下载 |
+| `ctx.signal` | 标准 `AbortSignal`，当任务超时或你在控制台点击**取消**时自动触发 |
+| `ctx.step.run(步骤名, 函数)` | 保存步骤检查点结果（超过 `128 KiB` 的大结果也会自动转存 R2），下次重试时直接跳过已成功的步骤 |
+| `ctx.runId` | 本次任务的唯一运行编号，多次重试期间始终不变 |
+| `ctx.attemptNumber`、`ctx.maxAttempts` | 当前是第几次尝试（从 `1` 开始，如第 `2` 次 / 共 `3` 次） |
+| `ctx.idempotencyKey` | 触发时传入或系统自动生成的防重幂等键 |
 
-## 等待与局部重试
+## 2. 失败自动重试（以及遇到死错时如何立刻停下）
+
+默认情况下，只要你的 `run()` 抛出了异常或网络闪断，FlareTask 会自动帮你**最多尝试 3 次**（首次运行 + 自动重试 2 次），重试前自动等待约 2 秒、4 秒（指数退避）。
+
+但如果遇到的是**重试一百遍也没用的确定性错误**（比如用户填的邮箱根本不存在、忘配 API Key、收到 404），请抛出 **`AbortTaskRunError`**，让任务当场结束、不再白费力气重试：
+
+```ts
+import { AbortTaskRunError, task } from "@flaretask/sdk"
+
+export const syncCustomer = task({
+  id: "customer.sync",
+  retry: {
+    maxAttempts: 4,
+    initialDelayMs: 2000,
+    factor: 2,
+  },
+  async run({ customerId }: { customerId: string }) {
+    const res = await fetch(`https://api.example.com/customers/${customerId}`)
+
+    if (res.status === 404) {
+      // 确定性错误 -> 立刻终止，跳过后续重试
+      throw new AbortTaskRunError(`找不到客户 ${customerId}`, {
+        code: "CUSTOMER_NOT_FOUND",
+      })
+    }
+    if (!res.ok) {
+      // 429 限流或 5xx 临时故障 -> 抛出普通 Error，交由平台自动退避重试！
+      throw new Error(`上游接口繁忙 (${res.status})`)
+    }
+
+    return await res.json()
+  },
+})
+```
+
+### 任务级 `retry` 配置表
+
+| 字段 | 默认值与可配范围 |
+| --- | --- |
+| `maxAttempts` | 默认 `3`（首次 + 重试 2 次），范围 `1–20`；设为 `1` 则关闭自动重试 |
+| `backoff` | `"exponential"` *（默认，每次等待翻倍）* 或 `"fixed"` *（固定间隔）* |
+| `initialDelayMs` | 第一次重试前等待毫秒数，默认 `2000`（2 秒），范围 `200–300,000` |
+| `factor` | 指数退避翻倍倍数，默认 `2`，范围 `1–10` |
+| `maxDelayMs` | 单次等待间隔上限，默认 `120,000`（2 分钟） |
+| `randomize` | 默认 `true`（附带轻微随机抖动，避免大批量任务在同一毫秒齐刷刷重试压垮外部接口） |
+
+## 3. 只在原地重试某一行网络请求（`retry.onThrow`）
+
+如果一个大任务前面已经跑了半分钟，你只想对其中某一次容易抖动的 `fetch` 请求做快速原地重试（而不是从头重跑整个函数），可以用 `retry.onThrow`：
 
 ```ts
 import { AbortTaskRunError, retry, wait } from "@flaretask/sdk"
 
-export async function readStatus(url: URL, signal: AbortSignal) {
-  await wait.for({ milliseconds: 250, signal })
-  return retry.onThrow(async () => {
-    const response = await fetch(url, { signal })
-    if (response.status === 404) throw new AbortTaskRunError("Missing report")
-    if (!response.ok) throw new Error("Status " + response.status)
-    return response.json()
-  }, { maxAttempts: 3, minTimeoutInMs: 500, maxTimeoutInMs: 3000, signal })
+export async function fetchJsonWithRetry(url: string, signal: AbortSignal) {
+  await wait.for({ milliseconds: 200, signal })
+  return retry.onThrow(
+    async () => {
+      const res = await fetch(url, { signal })
+      if (res.status === 404) throw new AbortTaskRunError("资源不存在")
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      return res.json()
+    },
+    { maxAttempts: 3, minTimeoutInMs: 500, maxTimeoutInMs: 3000, signal },
+  )
 }
 ```
 
-`wait.for` 会把 `ms` 或 `milliseconds`、`seconds`、`minutes`、`hours`、`days` 指定的时间相加。`wait.until({ date })` 接收 `Date` 或 ISO 字符串。两者都支持 `signal`，未提供时沿用当前尝试的取消信号。等待期间仍占用执行槽和运行时间。指定未来的启动时间可用[延迟触发](./queues)。若要在运行途中释放执行槽，可在[工作流](./workflows)内用 `ctx.sleep` 或 `ctx.sleepUntil`。
+> [!TIP] `wait.for` 和工作流 `ctx.sleep` 怎么选？
+> `wait.for({ seconds: 3 })` 是在当前容器进程里原地暂停几秒（适合两次接口调用之间喘口气）；如果你需要暂停**几十分钟、几小时甚至几天**，请使用 [`workflow()` 工作流](./workflows)里的 `await ctx.sleep("2h")`，等待期间会彻底释放容器，不占并发也不耗运行时间！
 
-`retry.onThrow(fn, options)` 在同一进程内重试，传给 `fn` 的序号从 1 开始。默认共尝试 3 次，初始间隔 1000 毫秒，系数 2，最高 30000 毫秒。默认 `randomize: true` 会在计算所得间隔的 50% 到 100% 之间随机取值。可以设置 `shouldRetry(error, attempt)` 缩小重试范围。返回 `false` 会把错误向外抛出，外层任务仍会应用自身策略。
+## 4. 生命周期钩子与按 `Retry-After` 指定重试时刻
 
-## 处理生命周期事件
+当第三方 AI 接口返回「请等 60 秒后再试」，或者你想在**最后一次重试也彻底失败时**发一条飞书/钉钉告警，可以使用生命周期钩子：
 
 ```ts
-import { AbortTaskRunError, logger, task } from "@flaretask/sdk"
+import { logger, task } from "@flaretask/sdk"
 
-export const validateReport = task<{ rows: number[] }, { count: number }>({
-  id: "report.validate",
-  retry: { maxAttempts: 3, initialDelayMs: 2000, randomize: false },
-  onStartAttempt({ ctx }) {
-    logger.info("Starting", { attempt: ctx.attemptNumber })
-  },
-  async run(input: { rows: number[] }) {
-    if (!input.rows.length) {
-      throw new AbortTaskRunError("No rows", { code: "EMPTY_REPORT" })
-    }
-    if (input.rows.some(n => n < 0)) throw new RangeError("Negative value")
-    return { count: input.rows.length }
-  },
-  onSuccess({ output }) {
-    logger.info("Validated", output)
+class RateLimitError extends Error {
+  constructor(public retryAfterSec: number) {
+    super(`触发限流，需等待 ${retryAfterSec} 秒`)
+  }
+}
+
+export const importCatalog = task({
+  id: "catalog.import",
+  retry: { maxAttempts: 4 },
+  async run(_input: Record<string, never>) {
+    // 遇到限流时可抛出 RateLimitError(60)
+    return { imported: true }
   },
   catchError({ error }) {
-    if (error instanceof RangeError) return { skipRetrying: true }
+    if (error instanceof RateLimitError) {
+      // 精确指定下一次重试的时间点！
+      return { retryAt: new Date(Date.now() + error.retryAfterSec * 1000) }
+    }
+    if (error instanceof SyntaxError) {
+      return { skipRetrying: true }
+    }
   },
-  onFailure({ ctx }) {
-    logger.error("Validation failed", { runId: ctx.runId })
+  onFailure({ ctx, error }) {
+    // 只有在不可重试或最后一次尝试也失败时才会触发一次，适合发告警通知
+    logger.error("商品导入最终失败", { runId: ctx.runId, reason: String(error) })
   },
 })
 ```
 
-输入校验通过后，按 `onStartAttempt`、`run`、`onSuccess` 的顺序执行。钩子接收 `payload` 和 `ctx`，成功钩子还收到 `output`，错误钩子还收到 `error`。`onSuccess` 自身抛错可能引发整次重试。
-
-工作流暂停时跳过 `onSuccess`、`onFailure` 和 `catchError`。每次恢复后会再次调用 `onStartAttempt` 和 `run`，`attemptId` 会更新，`attemptNumber` 保持不变。开始钩子应允许重复执行。暂停期间不消耗执行器时间。
-
-普通异常会进入 `catchError`。返回 `{ skipRetrying: true }` 可以阻止后续尝试。当前执行器不应用 `retryAt`。`AbortTaskRunError` 直接结束局部重试和任务重试，跳过 `catchError`，默认错误码为 `ABORT_TASK_RUN`，运行终态为 `failed`。
-
-可处理的异常在不可重试或最后一次尝试失败时触发 `onFailure`。输入校验失败、进程崩溃或被强制终止时，不应依赖此钩子完成清理。
-
-## 配置整次任务的重试
-
-| `retry` 字段 | 默认值与约束 |
-| --- | --- |
-| `maxAttempts` | 默认 3，范围 1 到 20。设为 1 可关闭整次自动重试 |
-| `backoff` | 默认 `exponential`，可选 `fixed` |
-| `factor` | 指数退避系数，默认 2，范围 1 到 10 |
-| `initialDelayMs` | 默认 2000，范围 200 到 300000。别名 `minTimeoutInMs` |
-| `maxDelayMs` | 默认 120000，范围 500 到 3600000。别名 `maxTimeoutInMs` |
-| `randomize` | 默认 `true`，在基础间隔上增加随机延迟，最多为该间隔的 25% 或 1500 毫秒中的较小值 |
-| `disconnectGraceSec` | 租约到期后的宽限期，默认 30 秒，范围 0 到 1800 秒 |
-
-例如关闭随机延迟后，默认三次尝试之间依次等待 2 秒和 4 秒。任务重试会创建新的尝试，从 `run` 开头重新执行。若内部操作和整次任务都尝试三次，同一外部调用最多可能发出九次。请按接口的副作用和超时预算选择一层或两层重试。
+- **`catchError`**：返回 `{ skipRetrying: true }` 立即放弃后续重试；返回 `{ retryAt: Date }` 按你指定的时间安排下一次尝试。
+- **`onStartAttempt` / `onSuccess` / `onFailure`**：分别在每次尝试开始前、执行成功时、以及最终彻底失败时调用。

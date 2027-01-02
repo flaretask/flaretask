@@ -13,8 +13,10 @@ import {
   createTicketId,
   isTerminalRunStatus,
   parseRunId,
+  selectShard,
   type ExecutePayload,
   type LeaseHeartbeatItem,
+  type MachinePreset,
   type PayloadRef,
   type ReleaseManifest,
   type RunDetail,
@@ -23,7 +25,7 @@ import {
   type StructuredTaskError,
   type TargetArch,
 } from "@flaretask/protocol";
-import type { Env, OutboxQueueMessage } from "../env.js";
+import { resolveVaultSecrets, type Env, type OutboxQueueMessage } from "../env.js";
 import { instanceNamespace, managedKey, type ManagedReservation } from "./managed-capacity.js";
 import { sha256Hex, signScopedToken } from "../lib/auth.js";
 import { decryptSecretValue, signR2DownloadUrl } from "../lib/crypto.js";
@@ -52,6 +54,8 @@ export interface EnqueueRunInput {
   releaseReady: boolean;
   pool: string;
   runtimeProfile: RuntimeProfile;
+  machinePreset?: MachinePreset;
+  requiredCaps?: string[];
   queueName?: string | null;
   queueConcurrencyLimit?: number | null;
   concurrencyKey: string | null;
@@ -89,6 +93,8 @@ type RunRow = {
   release_id: string;
   pool: string;
   runtime_profile: string;
+  machine_preset: string;
+  required_caps_json: string;
   queue_name: string | null;
   queue_concurrency_limit: number | null;
   concurrency_key: string | null;
@@ -139,6 +145,8 @@ type ScheduleRow = {
   task_id: string;
   pool: string;
   runtime_profile: string;
+  machine_preset: string;
+  required_caps_json: string;
   queue_name: string | null;
   queue_concurrency_limit: number | null;
   bundles_json: string | null;
@@ -157,6 +165,13 @@ type ScheduleRow = {
   next_fire_ms: number | null;
   last_fire_ms: number | null;
 };
+
+const IO_LANES_PER_INSTANCE = 16;
+const ARCHIVE_GC_INTERVAL_MS = 5 * 60_000;
+
+function isManagedCloudflarePool(pool: string): boolean {
+  return pool === "cloudflare" || pool === "worker";
+}
 
 function parseTagsJson(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -180,6 +195,12 @@ export class SchedulerDO {
   private callbackOrigin: string | null = null;
   /** Ephemeral runtime secrets cache per enqueue (NEVER persisted in SQLite). */
   private pendingSecrets = new Map<string, Record<string, string>>();
+  /** Event-driven in-memory waiters for `GET /runs/:id/wait` (eliminates 150ms Worker polling storm). */
+  private readonly terminalWaiters = new Map<string, Set<() => void>>();
+  /** Throttles D1 archive retention GC to once per 5 minutes per DO instance instead of every alarm tick. */
+  private lastArchiveGcAtMs = 0;
+  /** Cached `(projectId, environment)` scope so archive GC hits `idx_run_read_index_gc` instead of scanning cross-tenant. */
+  private scopeHint: { projectId: string; environment: string } | null = null;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -229,7 +250,15 @@ export class SchedulerDO {
         return this.handleEnqueue(body);
       }
       if (request.method === "GET" && url.pathname.startsWith("/runs/")) {
-        const runId = decodeURIComponent(url.pathname.slice("/runs/".length));
+        const rest = url.pathname.slice("/runs/".length);
+        if (rest.endsWith("/wait")) {
+          const runId = decodeURIComponent(rest.slice(0, -"/wait".length));
+          const rawTimeoutMs = Number(url.searchParams.get("timeoutMs") ?? "20000");
+          const timeoutMs = Math.min(25_000, Math.max(50, Number.isFinite(rawTimeoutMs) ? rawTimeoutMs : 20_000));
+          const parentRunId = url.searchParams.get("parentRunId");
+          return this.handleWaitRun(runId, timeoutMs, parentRunId, request.signal);
+        }
+        const runId = decodeURIComponent(rest);
         return this.handleGetRun(runId, url.searchParams.has("diagnostics"));
       }
       // Only the authenticated replay handler requests this record. Never add
@@ -348,6 +377,10 @@ export class SchedulerDO {
         };
         return this.handleComplete(body);
       }
+      if (request.method === "POST" && url.pathname === "/capacity-available") {
+        this.ctx.waitUntil(this.dispatchQueuedManagedRuns(4));
+        return Response.json({ ok: true });
+      }
       if (request.method === "GET" && url.pathname === "/release-refs") {
         const releaseId = url.searchParams.get("releaseId") ?? "";
         return this.handleCountReleaseRefs(releaseId);
@@ -362,7 +395,11 @@ export class SchedulerDO {
           forceImmediateRetryRunId?: string;
           forceCronScheduleId?: string;
           forceExpireIdempotencyKey?: string;
+          forceArchiveGc?: boolean;
         };
+        if (body.forceArchiveGc !== false) {
+          this.lastArchiveGcAtMs = 0;
+        }
         if (body.forceExpireRunId) {
           this.ctx.storage.sql.exec(
             `UPDATE runs SET next_wakeup_at_ms = ? WHERE run_id = ?`,
@@ -420,7 +457,9 @@ export class SchedulerDO {
       )
       .toArray();
 
+    const shardCountCache = new Map<string, number>();
     for (const sched of dueSchedules) {
+      this.scopeHint ??= { projectId: sched.project_id, environment: sched.environment };
       const fireMs = sched.next_fire_ms ?? now;
       const fireEpochSec = Math.floor(fireMs / 1000);
       const nextFireMs = computeNextCronFireMs(
@@ -443,17 +482,42 @@ export class SchedulerDO {
       const inputJson = JSON.stringify(cronInput);
       const inputHash = await sha256Hex(inputJson);
 
-      await this.handleEnqueue({
+      const envScopeKey = `${sched.project_id}:${sched.environment}`;
+      let shardCount = shardCountCache.get(envScopeKey);
+      if (shardCount === undefined) {
+        shardCount = 1;
+        if (this.env.CATALOG_DB) {
+          try {
+            const envRow = await this.env.CATALOG_DB.prepare(
+              `SELECT scheduler_shard_count FROM environments WHERE project_id = ? AND environment = ?`
+            )
+              .bind(sched.project_id, sched.environment)
+              .first<{ scheduler_shard_count: number }>();
+            if (envRow && envRow.scheduler_shard_count > 1) {
+              shardCount = envRow.scheduler_shard_count;
+            }
+          } catch {
+            shardCount = 1;
+          }
+        }
+        shardCountCache.set(envScopeKey, shardCount);
+      }
+
+      const partitionKey = sched.queue_name ? `queue:${sched.queue_name}` : `cron:${sched.schedule_id}`;
+      const targetShardId = selectShard(partitionKey, shardCount);
+      const enqueueInput: EnqueueRunInput = {
         tenantId: sched.tenant_id,
         projectId: sched.project_id,
         environment: sched.environment,
-        shardId: 0,
+        shardId: targetShardId,
         taskId: sched.task_id,
         workflow: Boolean(sched.workflow),
         releaseId: sched.release_id,
         releaseReady: true,
         pool: sched.pool,
         runtimeProfile: sched.runtime_profile as RuntimeProfile,
+        machinePreset: (sched.machine_preset || "basic") as MachinePreset,
+        requiredCaps: parseTagsJson(sched.required_caps_json),
         queueName: sched.queue_name,
         queueConcurrencyLimit: sched.queue_concurrency_limit,
         concurrencyKey: null,
@@ -479,7 +543,21 @@ export class SchedulerDO {
         scheduledForMs: null,
         releaseWaitTimeoutSec: 60,
         primaryRegion: "enam",
-      });
+        callbackOrigin: this.env.CONTROL_PLANE_CALLBACK_URL ?? this.callbackOrigin ?? undefined,
+      };
+
+      if (targetShardId === 0) {
+        await this.handleEnqueue(enqueueInput);
+      } else {
+        const targetStub = this.env.SCHEDULER_DO.get(
+          this.env.SCHEDULER_DO.idFromName(`${sched.project_id}:${sched.environment}:s${targetShardId}`)
+        );
+        await targetStub.fetch("https://scheduler.internal/enqueue", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(enqueueInput),
+        });
+      }
       processed++;
     }
 
@@ -532,6 +610,91 @@ export class SchedulerDO {
       }
     }
 
+    // 4b. Indexed, throttled Archive Retention GC for D1 read index, DLQ, and R2 per-run logs/artifacts
+    // Throttled to once per 5 minutes per DO instance and scoped to `idx_run_read_index_gc` so D1 never performs full-table scans.
+    const archiveRetentionDays = Math.max(
+      retentionDays,
+      Number(this.env.ARCHIVE_RETENTION_DAYS || "30")
+    );
+    const archiveCutoffMs = now - archiveRetentionDays * 86_400_000;
+    if (
+      this.env.CATALOG_DB &&
+      this.env.ARTIFACTS_BUCKET &&
+      now - this.lastArchiveGcAtMs >= ARCHIVE_GC_INTERVAL_MS
+    ) {
+      this.lastArchiveGcAtMs = now;
+      try {
+        const scope =
+          this.scopeHint ??
+          (() => {
+            const r =
+              sql.exec<{ project_id: string; environment: string }>(
+                `SELECT project_id, environment FROM runs LIMIT 1`
+              ).toArray()[0] ??
+              sql.exec<{ project_id: string; environment: string }>(
+                `SELECT project_id, environment FROM schedules LIMIT 1`
+              ).toArray()[0];
+            if (r) this.scopeHint = { projectId: r.project_id, environment: r.environment };
+            return this.scopeHint;
+          })();
+
+        const stmt = scope
+          ? this.env.CATALOG_DB.prepare(
+              `SELECT run_id, tenant_id, project_id, environment FROM run_read_index
+               WHERE project_id = ? AND environment = ?
+                 AND status IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms < ?
+               ORDER BY updated_at_ms ASC LIMIT 25`
+            ).bind(scope.projectId, scope.environment, archiveCutoffMs)
+          : this.env.CATALOG_DB.prepare(
+              `SELECT run_id, tenant_id, project_id, environment FROM run_read_index
+               WHERE status IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms < ?
+               ORDER BY updated_at_ms ASC LIMIT 25`
+            ).bind(archiveCutoffMs);
+
+        const { results: expiredIndex } = await stmt.all<{
+          run_id: string;
+          tenant_id: string;
+          project_id: string;
+          environment: string;
+        }>();
+
+        if (scope) {
+          await this.env.CATALOG_DB.prepare(
+            `DELETE FROM shard_idempotency_keys WHERE project_id = ? AND environment = ? AND expires_at_ms <= ?`
+          )
+            .bind(scope.projectId, scope.environment, now)
+            .run()
+            .catch(() => {});
+        }
+
+        for (const row of expiredIndex) {
+          for (const prefix of [
+            `tenants/${row.tenant_id}/projects/${row.project_id}/logs/${row.run_id}/`,
+            `tenants/${row.tenant_id}/projects/${row.project_id}/runs/${row.run_id}/`,
+          ]) {
+            let cursor: string | undefined;
+            do {
+              const listed = await this.env.ARTIFACTS_BUCKET.list({ prefix, cursor, limit: 500 });
+              if (listed.objects.length > 0) {
+                await this.env.ARTIFACTS_BUCKET.delete(listed.objects.map((o) => o.key));
+              }
+              cursor = listed.truncated ? listed.cursor : undefined;
+            } while (cursor);
+          }
+          await this.env.CATALOG_DB.prepare(
+            `DELETE FROM dlq_entries WHERE run_id = ? AND project_id = ? AND environment = ?`
+          )
+            .bind(row.run_id, row.project_id, row.environment)
+            .run();
+          await this.env.CATALOG_DB.prepare(`DELETE FROM run_read_index WHERE run_id = ?`)
+            .bind(row.run_id)
+            .run();
+        }
+      } catch {
+        // Best-effort archive cleanup; never block core scheduler alarm progress.
+      }
+    }
+
     // 5. Re-arm Alarm
     if (processed >= batchLimit || expired.length === 100) {
       await this.ctx.storage.setAlarm(now + 100);
@@ -580,6 +743,7 @@ export class SchedulerDO {
     tenantId: string,
     manifest: ReleaseManifest
   ): Promise<Response> {
+    this.scopeHint = { projectId: manifest.projectId, environment: manifest.environment };
     const now = Date.now();
     const bundles: StoredBundlesInfo = {
       codeR2Key: manifest.codeBundle.r2Key,
@@ -613,16 +777,18 @@ export class SchedulerDO {
       this.ctx.storage.sql.exec(
         `INSERT INTO schedules (
           schedule_id, tenant_id, project_id, environment, release_id, task_id, workflow,
-          pool, runtime_profile, queue_name, queue_concurrency_limit, bundles_json,
+          pool, runtime_profile, machine_preset, required_caps_json, queue_name, queue_concurrency_limit, bundles_json,
           max_attempts, retry_backoff, retry_factor, retry_initial_delay_ms, retry_max_delay_ms, retry_randomize,
           timeout_sec, lease_duration_sec, disconnect_grace_sec, cron_expr, timezone, enabled, next_fire_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(schedule_id) DO UPDATE SET
           workflow = excluded.workflow,
           task_id = excluded.task_id,
           release_id = excluded.release_id,
           pool = excluded.pool,
           runtime_profile = excluded.runtime_profile,
+          machine_preset = excluded.machine_preset,
+          required_caps_json = excluded.required_caps_json,
           queue_name = excluded.queue_name,
           queue_concurrency_limit = excluded.queue_concurrency_limit,
           bundles_json = excluded.bundles_json,
@@ -648,6 +814,8 @@ export class SchedulerDO {
         taskDef.workflow ? 1 : 0,
         taskDef.pool,
         taskDef.runtime,
+        taskDef.machine ?? "basic",
+        JSON.stringify(taskDef.requiredCaps ?? []),
         taskDef.queueName ?? null,
         taskDef.queueConcurrencyLimit ?? null,
         JSON.stringify(bundles),
@@ -672,6 +840,7 @@ export class SchedulerDO {
   }
 
   private async handleEnqueue(input: EnqueueRunInput): Promise<Response> {
+    this.scopeHint = { projectId: input.projectId, environment: input.environment };
     const now = Date.now();
     if (input.workflowParent) {
       // The gateway did async lookups since verifying this lease. Check it again
@@ -747,13 +916,13 @@ export class SchedulerDO {
     this.ctx.storage.sql.exec(
       `INSERT INTO runs (
         run_id, tenant_id, project_id, environment, task_id, release_id, pool, workflow_clock,
-        runtime_profile, queue_name, queue_concurrency_limit, concurrency_key, concurrency_limit,
+        runtime_profile, machine_preset, required_caps_json, queue_name, queue_concurrency_limit, concurrency_key, concurrency_limit,
         tags_json, parent_run_id, replayed_from, bundles_json, primary_region,
         idempotency_key, input_hash, input_ref_json, status, attempt_count, max_attempts,
         retry_backoff, retry_factor, retry_initial_delay_ms, retry_max_delay_ms, retry_randomize,
         timeout_sec, lease_duration_sec, disconnect_grace_sec, scheduled_for_ms,
         release_wait_until_ms, next_wakeup_at_ms, ticket_seq, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       runId,
       input.tenantId,
       input.projectId,
@@ -763,6 +932,8 @@ export class SchedulerDO {
       input.pool,
       input.workflow ? 0 : null,
       input.runtimeProfile,
+      input.machinePreset ?? "basic",
+      JSON.stringify(input.requiredCaps ?? []),
       input.queueName ?? null,
       input.queueConcurrencyLimit ?? null,
       input.concurrencyKey,
@@ -887,8 +1058,40 @@ export class SchedulerDO {
         )
         .toArray()[0];
       if (nextQueued && !dispatched.has(nextQueued.run_id) && this.hasConcurrencyCapacity(nextQueued)) {
+        dispatched.add(nextQueued.run_id);
         await this.dispatchQueuedRun(nextQueued.run_id);
       }
+    }
+
+    // Event-driven wake for unqueued / non-named-queue managed tasks waiting on container capacity
+    const nextManaged = this.ctx.storage.sql
+      .exec<RunRow>(
+        `SELECT * FROM runs
+         WHERE pool IN ('cloudflare', 'worker') AND status = 'queued'
+         ORDER BY created_at_ms ASC LIMIT 2`
+      )
+      .toArray();
+    for (const candidate of nextManaged) {
+      if (!dispatched.has(candidate.run_id) && this.hasConcurrencyCapacity(candidate)) {
+        dispatched.add(candidate.run_id);
+        await this.dispatchQueuedRun(candidate.run_id);
+        break;
+      }
+    }
+  }
+
+  private async dispatchQueuedManagedRuns(maxBatch = 4): Promise<void> {
+    const queued = this.ctx.storage.sql
+      .exec<RunRow>(
+        `SELECT * FROM runs
+         WHERE pool IN ('cloudflare', 'worker') AND status = 'queued'
+         ORDER BY created_at_ms ASC LIMIT ?`,
+        maxBatch
+      )
+      .toArray();
+    for (const run of queued) {
+      if (!this.hasConcurrencyCapacity(run)) continue;
+      await this.dispatchQueuedRun(run.run_id);
     }
   }
 
@@ -935,6 +1138,7 @@ export class SchedulerDO {
           allowed_pool_ids_json: string | null;
         }>();
 
+      const { primary, previous } = resolveVaultSecrets(this.env);
       const out: Record<string, string> = {};
       for (const row of results) {
         if (row.allowed_pool_ids_json) {
@@ -944,7 +1148,8 @@ export class SchedulerDO {
         out[row.name] = await decryptSecretValue(
           row.ciphertext_b64,
           row.iv_b64,
-          this.env.JWT_SIGNING_SECRET
+          primary,
+          previous
         );
       }
       return Object.keys(out).length > 0 ? out : undefined;
@@ -982,7 +1187,8 @@ export class SchedulerDO {
     const leaseId = createLeaseId();
     // Each segment gets a fresh lease. Only failures consume the retry budget.
     const attemptNumber = run.attempt_count + (run.resume_pending ? 0 : 1);
-    const ackDeadlineMs = now + (run.pool === "cloudflare" ? 45_000 : 20_000);
+    const managed = isManagedCloudflarePool(run.pool);
+    const ackDeadlineMs = now + (managed ? 45_000 : 20_000);
     const leaseUntilMs = now + run.lease_duration_sec * 1000;
 
     assertRunTransition(run.status, "leased");
@@ -1051,7 +1257,7 @@ export class SchedulerDO {
       {
         sub: params.runnerId,
         scope: "attempt:exec",
-        managed: run.pool === "cloudflare",
+        managed,
         ...(run.workflow_clock !== null ? { workflowReleaseId: run.release_id } : {}),
         tenantId: run.tenant_id,
         projectId: run.project_id,
@@ -1124,6 +1330,7 @@ export class SchedulerDO {
       slotId: params.slotId,
       idempotencyKey: run.idempotency_key,
       runtimeProfile: run.runtime_profile as RuntimeProfile,
+      machine: (run.machine_preset || "basic") as MachinePreset,
       bundles: resolvedBundles,
       input: inputRef,
       attemptToken,
@@ -1541,7 +1748,11 @@ export class SchedulerDO {
 
     if (canRetry) {
       assertRunTransition(run.status, "retry_wait");
-      const nextRetryMs = now + this.computeRetryDelayMs(run);
+      const explicitRetryMs =
+        typeof errObj.retryAtMs === "number" && Number.isFinite(errObj.retryAtMs)
+          ? Math.min(now + 7 * 86_400_000, Math.max(now + 50, errObj.retryAtMs))
+          : null;
+      const nextRetryMs = explicitRetryMs ?? now + this.computeRetryDelayMs(run);
 
       this.ctx.storage.sql.exec(
         `UPDATE runs
@@ -1610,7 +1821,7 @@ export class SchedulerDO {
       if (run.active_attempt_id && run.active_lease_id) {
         const attemptId = run.active_attempt_id;
         const leaseId = run.active_lease_id;
-        if (run.pool !== "cloudflare") {
+        if (!isManagedCloudflarePool(run.pool)) {
           const poolId = this.env.POOL_DO.idFromName(run.pool);
           const poolStub = this.env.POOL_DO.get(poolId);
           this.ctx.waitUntil(
@@ -1750,6 +1961,54 @@ export class SchedulerDO {
       concurrencyLimit: run.concurrency_limit,
       queueLimit: run.queue_concurrency_limit,
     };
+  }
+
+  private async handleWaitRun(
+    runId: string,
+    timeoutMs: number,
+    parentRunId: string | null,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    const initial = this.getRunRow(runId);
+    if (!initial) return Response.json({ error: "Run not found" }, { status: 404 });
+    if (parentRunId && initial.parent_run_id !== parentRunId) {
+      return Response.json({ error: "CHILD_RUN_NOT_FOUND" }, { status: 404 });
+    }
+    if (isTerminalRunStatus(initial.status)) {
+      return this.handleGetRun(runId, false);
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        const set = this.terminalWaiters.get(runId);
+        if (set) {
+          set.delete(finish);
+          if (set.size === 0) this.terminalWaiters.delete(runId);
+        }
+        resolve();
+      };
+      let set = this.terminalWaiters.get(runId);
+      if (!set) {
+        set = new Set();
+        this.terminalWaiters.set(runId, set);
+      }
+      set.add(finish);
+      const timer = setTimeout(finish, timeoutMs);
+      if (signal) {
+        if (signal.aborted) {
+          finish();
+          return;
+        }
+        signal.addEventListener("abort", finish, { once: true });
+      }
+    });
+
+    return this.handleGetRun(runId, false);
   }
 
   private async handleGetRun(runId: string, diagnostics = false): Promise<Response> {
@@ -1921,39 +2180,61 @@ export class SchedulerDO {
       return;
     }
 
-    if (run.pool === "cloudflare") {
-      // Pick the lowest free managed slot index to prevent collisions during concurrent / parent-child runs
+    if (isManagedCloudflarePool(run.pool)) {
+      const isIoFastLane = run.machine_preset === "io" || run.pool === "worker";
       const busySlots = new Set(
         this.ctx.storage.sql
           .exec<{ active_slot_id: string | null }>(
             `SELECT active_slot_id FROM runs
-             WHERE pool = 'cloudflare' AND status IN ('leased', 'running', 'cancelling')`
+             WHERE pool IN ('cloudflare', 'worker') AND status IN ('leased', 'running', 'cancelling')`
           )
           .toArray()
           .map((r) => r.active_slot_id)
           .filter((v): v is string => Boolean(v))
       );
-      let slotIdx = 0;
-      while (busySlots.has(`managed-${slotIdx}`)) {
-        slotIdx++;
+
+      let slotLabel: string;
+      let physicalVmIdx: number;
+      if (isIoFastLane) {
+        let ioIdx = 0;
+        while (busySlots.has(`managed-io-${ioIdx}`)) {
+          ioIdx++;
+        }
+        slotLabel = `managed-io-${ioIdx}`;
+        physicalVmIdx = Math.floor(ioIdx / IO_LANES_PER_INSTANCE);
+      } else {
+        let slotIdx = 0;
+        while (busySlots.has(`managed-${slotIdx}`)) {
+          slotIdx++;
+        }
+        slotLabel = `managed-${slotIdx}`;
+        physicalVmIdx = slotIdx;
       }
+
       const modern = this.env.MANAGED_CONTAINER_ROUTE === "durable_object";
-      const parts = [run.tenant_id, run.project_id, run.environment, run.primary_region, run.runtime_profile];
+      const effectiveTier = isIoFastLane ? "io" : (run.machine_preset || "basic");
+      const machineTier = effectiveTier !== "basic" ? [effectiveTier] : [];
+      const parts = [run.tenant_id, run.project_id, run.environment, run.primary_region, run.runtime_profile, ...machineTier];
+      const shardId = parseRunId(runId).shardId;
+      const schedulerKey = `${run.project_id}:${run.environment}:s${shardId}`;
       const instanceKey = modern
-        ? managedKey(parts, parseRunId(runId).shardId, slotIdx)
-        : parts.join(":") + ":slot-" + slotIdx;
+        ? managedKey(parts, shardId, physicalVmIdx)
+        : parts.join(":") + ":slot-" + physicalVmIdx;
       const capacity = modern ? this.env.MANAGED_CAPACITY_DO.getByName("application") : undefined;
       let guard: ManagedReservation | undefined;
       if (capacity) {
-        const reservation = await capacity.fetch("https://capacity.internal/reserve", {
+        const reserveUrl =
+          `https://capacity.internal/reserve?schedulerKey=${encodeURIComponent(schedulerKey)}` +
+          `&projectId=${encodeURIComponent(run.project_id)}`;
+        const reservation = await capacity.fetch(reserveUrl, {
           method: "POST", body: instanceKey,
         });
         if (!reservation.ok) {
-          // Capacity is not an execution failure. Leave this run queued without
-          // consuming a retry and wake it even if it has no named queue.
+          // Waiter was atomically registered in ManagedCapacityDO on 429 so we wake immediately
+          // on slot release, with a 10s safety-net alarm instead of a 2s polling storm!
           this.ctx.storage.sql.exec(
             "UPDATE runs SET next_wakeup_at_ms = ? WHERE run_id = ? AND status = 'queued'",
-            Date.now() + 2_000, runId
+            Date.now() + 10_000, runId
           );
           await this.scheduleNextAlarm();
           return;
@@ -1966,10 +2247,10 @@ export class SchedulerDO {
       // retain the startup fence until its original deadline.
       let canSettle = true;
       try {
-        // Concurrent dispatches can have selected the same slot across the RPC.
+        // Concurrent dispatches can have selected the same logical slot across the RPC.
         if (guard && (!Number.isSafeInteger(guard.startByMs) || guard.startByMs <= Date.now() || this.ctx.storage.sql.exec(
-          "SELECT 1 FROM runs WHERE pool = 'cloudflare' AND active_slot_id = ? AND status IN ('leased','running','cancelling') LIMIT 1",
-          "managed-" + slotIdx
+          "SELECT 1 FROM runs WHERE pool IN ('cloudflare', 'worker') AND active_slot_id = ? AND status IN ('leased','running','cancelling') LIMIT 1",
+          slotLabel
         ).toArray().length)) {
           this.ctx.storage.sql.exec(
             "UPDATE runs SET next_wakeup_at_ms = ? WHERE run_id = ? AND status = 'queued'",
@@ -1982,7 +2263,7 @@ export class SchedulerDO {
         const grantRes = await this.handleGrantLease({
           runId: run.run_id,
           runnerId: instanceKey,
-          slotId: `managed-${slotIdx}`,
+          slotId: slotLabel,
           runnerArch: "linux/amd64",
           runnerKind: "managed",
         });
@@ -2075,7 +2356,7 @@ export class SchedulerDO {
         taskId: run.task_id,
         releaseId: run.release_id,
         concurrencyKey: run.concurrency_key,
-        requiredCaps: [],
+        requiredCaps: parseTagsJson(run.required_caps_json),
         priority: 0,
       }),
     });
@@ -2100,6 +2381,11 @@ export class SchedulerDO {
     }
     if (isTerminalRunStatus(run.status)) {
       this.pendingSecrets.delete(runId);
+      const waiters = this.terminalWaiters.get(runId);
+      if (waiters) {
+        this.terminalWaiters.delete(runId);
+        for (const notify of waiters) notify();
+      }
       if (run.parent_run_id) {
         const wait = this.pendingWait(run.parent_run_id);
         if (wait?.kind === "child" && wait.runId === runId) {
@@ -2113,6 +2399,9 @@ export class SchedulerDO {
       ...(run.workflow_clock !== null ? { workflow: true } : {}),
       tenantId: run.tenant_id, projectId: run.project_id, environment: run.environment,
       taskId: run.task_id, releaseId: run.release_id, pool: run.pool, queueName: run.queue_name,
+      concurrencyKey: run.concurrency_key, parentRunId: run.parent_run_id,
+      outputRefJson: run.output_ref_json,
+      callbackOrigin: this.env.CONTROL_PLANE_CALLBACK_URL ?? this.callbackOrigin,
       tags: parseTagsJson(run.tags_json), scheduledForMs: run.scheduled_for_ms,
       status: run.status, attemptCount: run.attempt_count,
       errorCode: error?.code, errorMessage: error?.message,

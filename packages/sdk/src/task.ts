@@ -130,9 +130,18 @@ export interface SchemaTaskDefinitionOptions<TSchema extends TaskSchema, TOutput
   run: (input: TSchema["_output"], ctx: TaskContext) => Promise<TOutput>;
 }
 
+export interface TaskExplicitOverrides {
+  readonly runtime?: RuntimeProfile;
+  readonly machine?: MachinePreset;
+  readonly pool?: string;
+  readonly timeoutSec?: number;
+  readonly retry?: TaskRetryDefaults;
+}
+
 export interface DefinedTask<TInput = unknown, TOutput = unknown, TParsedInput = TInput>
   extends TaskTypeCarrier<TInput, TOutput> {
   readonly __kind: "task_platform_task";
+  readonly __explicit?: TaskExplicitOverrides;
   readonly id: string;
   readonly runtime: RuntimeProfile;
   readonly machine: MachinePreset;
@@ -194,16 +203,33 @@ export function task<TInput = unknown, TOutput = unknown>(
   options: TaskDefinitionOptions<TInput, TOutput>
 ): DefinedTask<TInput, TOutput, TInput> {
   validateTaskId(options.id);
+  const explicitTimeout =
+    options.maxDuration !== undefined || options.timeoutSec !== undefined
+      ? TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec))
+      : undefined;
 
+  const defaultMachine: MachinePreset =
+    options.machine ?? (options.pool === "worker" ? "io" : "basic");
   const defined: DefinedTask<TInput, TOutput, TInput> = {
     __kind: "task_platform_task",
+    __explicit: {
+      ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
+      ...(options.machine !== undefined
+        ? { machine: options.machine }
+        : options.pool === "worker"
+          ? { machine: "io" }
+          : {}),
+      ...(options.pool !== undefined ? { pool: options.pool } : {}),
+      ...(explicitTimeout !== undefined ? { timeoutSec: explicitTimeout } : {}),
+      ...(options.retry !== undefined ? { retry: options.retry } : {}),
+    },
     id: options.id,
     runtime: options.runtime ?? "node22-slim",
-    machine: options.machine ?? "basic",
+    machine: defaultMachine,
     pool: options.pool ?? "cloudflare",
     queue: options.queue,
     requiredCaps: options.requiredCaps ?? [],
-    timeoutSec: TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec)),
+    timeoutSec: explicitTimeout ?? TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec)),
     leaseDurationSec: TaskManifestEntrySchema.shape.leaseDurationSec.parse(options.leaseDurationSec),
     concurrency: options.concurrency,
     retry: TaskManifestEntrySchema.shape.retry.parse(normalizeRetryPolicy(options.retry)),
@@ -213,17 +239,19 @@ export function task<TInput = unknown, TOutput = unknown>(
     catchError: options.catchError,
     run: options.run,
     trigger(payload, triggerOptions) {
+      const derivedKey = triggerOptions?.concurrencyKey ?? options.concurrency?.key(payload);
       return triggerTaskById<DefinedTask<TInput, TOutput, TInput>>(
         options.id,
         payload,
-        triggerOptions
+        derivedKey !== undefined ? { ...triggerOptions, concurrencyKey: derivedKey } : triggerOptions
       );
     },
     triggerAndWait(payload, triggerOptions) {
+      const derivedKey = triggerOptions?.concurrencyKey ?? options.concurrency?.key(payload);
       return triggerAndWaitTaskById<DefinedTask<TInput, TOutput, TInput>>(
         options.id,
         payload,
-        triggerOptions
+        derivedKey !== undefined ? { ...triggerOptions, concurrencyKey: derivedKey } : triggerOptions
       );
     },
   };
@@ -239,17 +267,34 @@ export function schemaTask<TSchema extends TaskSchema, TOutput = unknown>(
   options: SchemaTaskDefinitionOptions<TSchema, TOutput>
 ): { readonly schema: TSchema } & DefinedTask<TSchema["_input"], TOutput, TSchema["_output"]> {
   validateTaskId(options.id);
+  const explicitTimeout =
+    options.maxDuration !== undefined || options.timeoutSec !== undefined
+      ? TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec))
+      : undefined;
 
+  const defaultSchemaMachine: MachinePreset =
+    options.machine ?? (options.pool === "worker" ? "io" : "basic");
   type Definition = DefinedTask<TSchema["_input"], TOutput, TSchema["_output"]>;
   const defined: { readonly schema: TSchema } & Definition = {
     __kind: "task_platform_task",
+    __explicit: {
+      ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
+      ...(options.machine !== undefined
+        ? { machine: options.machine }
+        : options.pool === "worker"
+          ? { machine: "io" }
+          : {}),
+      ...(options.pool !== undefined ? { pool: options.pool } : {}),
+      ...(explicitTimeout !== undefined ? { timeoutSec: explicitTimeout } : {}),
+      ...(options.retry !== undefined ? { retry: options.retry } : {}),
+    },
     id: options.id,
     runtime: options.runtime ?? "node22-slim",
-    machine: options.machine ?? "basic",
+    machine: defaultSchemaMachine,
     pool: options.pool ?? "cloudflare",
     queue: options.queue,
     requiredCaps: options.requiredCaps ?? [],
-    timeoutSec: TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec)),
+    timeoutSec: explicitTimeout ?? TaskManifestEntrySchema.shape.timeoutSec.parse(resolveTimeoutSec(options.maxDuration, options.timeoutSec)),
     leaseDurationSec: TaskManifestEntrySchema.shape.leaseDurationSec.parse(options.leaseDurationSec),
     concurrency: options.concurrency,
     retry: TaskManifestEntrySchema.shape.retry.parse(normalizeRetryPolicy(options.retry)),
@@ -260,17 +305,21 @@ export function schemaTask<TSchema extends TaskSchema, TOutput = unknown>(
     catchError: options.catchError,
     run: options.run,
     trigger(payload, triggerOptions) {
+      const derivedKey = triggerOptions?.concurrencyKey ??
+        options.concurrency?.key(options.schema ? options.schema.parse(payload) : payload);
       return triggerTaskById<Definition>(
         options.id,
         payload,
-        triggerOptions
+        derivedKey !== undefined ? { ...triggerOptions, concurrencyKey: derivedKey } : triggerOptions
       );
     },
     triggerAndWait(payload, triggerOptions) {
+      const derivedKey = triggerOptions?.concurrencyKey ??
+        options.concurrency?.key(options.schema ? options.schema.parse(payload) : payload);
       return triggerAndWaitTaskById<Definition>(
         options.id,
         payload,
-        triggerOptions
+        derivedKey !== undefined ? { ...triggerOptions, concurrencyKey: derivedKey } : triggerOptions
       );
     },
   };

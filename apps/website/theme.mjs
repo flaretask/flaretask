@@ -23,49 +23,65 @@ export const fire = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 26"
 export const pages = [
   [
     "Start here",
-    "开始使用",
+    "5 分钟上手",
     [
-      ["overview", "Introduction", "介绍", "BookOpen"],
-      ["quickstart", "Quickstart", "快速开始", "Zap"],
-      ["concepts", "How it works", "工作原理", "Layers"],
-      ["nextjs", "Next.js integration", "接入 Next.js", "Blocks"],
-      ["trigger-dev", "From Trigger.dev", "从 Trigger.dev 迁移", "ArrowRight"],
+      ["overview", "Welcome", "认识 FlareTask", "BookOpen"],
+      ["quickstart", "Run your first task", "在电脑上运行", "Zap"],
+      ["deploy", "Deploy to Cloudflare", "部署到 Cloudflare", "Cloud"],
+      ["customize", "Change the example", "修改你的任务", "Pencil"],
+      ["connect", "Call from your app", "从网站调用"],
+    ],
+  ],
+  [
+    "Practical guides",
+    "实战指南",
+    [
+      ["deploy-guide", "Deploy guide & FAQ", "部署全流程与避坑", "Cloud"],
+      ["nextjs", "Next.js guide", "接入 Next.js", "Blocks"],
+      ["secrets", "API keys & secrets", "调用外部 API 与密钥"],
+      ["schedules", "Scheduled jobs (Cron)", "定时任务（Cron）"],
+      ["dashboard", "Using the Dashboard", "使用控制台"],
+      ["troubleshooting", "Troubleshooting & FAQ", "常见问题排查"],
     ],
   ],
   [
     "TypeScript SDK",
     "TypeScript SDK",
     [
-      ["tasks", "Define tasks", "定义任务"],
+      ["tasks", "Define tasks & Zod", "定义任务与参数校验"],
       ["trigger", "Trigger tasks", "触发任务"],
-      ["runs", "Manage runs", "管理运行记录"],
-      ["workflows", "Workflows & steps", "编排与检查点"],
-      ["queues", "Queues & delays", "队列与延迟"],
-      ["schedules", "Schedules", "定时任务"],
-      ["runtime", "Context & retries", "上下文与重试"],
+      ["runs", "Status & results", "查询状态与结果"],
+      ["runtime", "Logs, files & retries", "日志、文件与重试"],
+      ["queues", "Concurrency & delays", "并发、延迟与防重"],
+      ["workflows", "Workflows & approvals", "工作流与人工审批"],
     ],
   ],
   [
-    "Build & operate",
-    "构建与运维",
+    "CLI & configuration",
+    "命令行与配置",
     [
-      ["cli", "CLI reference", "命令行参考"],
-      ["config", "Configuration", "项目配置"],
-      ["deployment", "Deployments", "发布与回滚"],
-      ["runners", "Runners", "执行器"],
-      ["secrets", "Secrets", "密钥管理"],
-      ["dashboard", "Dashboard", "控制台"],
-      ["troubleshooting", "Troubleshooting", "排查问题"],
+      ["cli", "CLI commands", "命令行工具"],
+      ["config", "Project configuration", "项目配置与打包"],
     ],
   ],
   [
     "HTTP API",
     "HTTP API",
     [
-      ["http", "Authentication", "鉴权"],
-      ["http-runs", "Runs & artifacts", "运行与产物"],
-      ["http-releases", "Release management", "版本与管理"],
-      ["protocol", "Runner protocol", "执行器协议"],
+      ["http", "Authentication", "鉴权与只读令牌"],
+      ["http-runs", "Runs, logs & files", "运行、日志与文件"],
+      ["http-releases", "Releases & schedules", "版本、定时与密钥"],
+    ],
+  ],
+  [
+    "Architecture & advanced",
+    "架构、运维与迁移",
+    [
+      ["concepts", "How it works", "底层工作原理", "Layers"],
+      ["deployment", "Releases, CI & rollbacks", "多环境发布与回滚"],
+      ["runners", "Self-hosted servers", "接入自有服务器"],
+      ["protocol", "Runner protocol", "执行器通信协议"],
+      ["trigger-dev", "From Trigger.dev", "从 Trigger.dev 迁移", "ArrowRight"],
     ],
   ],
 ]
@@ -82,15 +98,96 @@ export function codeBlock(code, lang = "ts", zh = false) {
   const label = zh ? "复制代码" : "Copy code"
   return `<div class="block"><div class="code-title"><span>${esc(lang || "text")}</span><button data-copy title="${label}" aria-label="${label}">${icon("Copy", 15)}</button></div><pre><code class="hljs">${highlight(code.trimEnd(), lang)}</code></pre></div>`
 }
+// Let a new user copy one command at a time. npm can ask an interactive
+// question, which otherwise consumes the next line of a multi-line paste.
+function commandList(commands, zh) {
+  const all = zh ? "复制全部命令" : "Copy all commands"
+  const rows = commands.map((line, i) => {
+    const label = zh ? "复制第 " + (i + 1) + " 行命令" : "Copy command " + (i + 1)
+    return `<span class="command-row"><span>${highlight(line, "sh")}</span><button data-copy data-line title="${label}" aria-label="${label}">${icon("Copy", 15)}</button></span>`
+  })
+  return `<div class="block command-list"><div class="code-title"><span>${zh ? "逐行执行" : "Run one line at a time"}</span><button data-copy title="${all}" aria-label="${all}">${icon("Copy", 15)}</button></div><pre><code class="hljs">${rows.join("\n")}</code></pre></div>`
+}
 export function article(src, zh) {
   const md = new MarkdownIt({ html: false, linkify: false })
   const toc = [],
     used = new Set()
-  md.renderer.rules.fence = (tokens, i) =>
-    codeBlock(tokens[i].content, tokens[i].info.trim().split(/\s+/)[0], zh)
+  md.renderer.rules.fence = (tokens, i) => {
+    const lang = tokens[i].info.trim().split(/\s+/)[0]
+    const lines = tokens[i].content.trimEnd().split("\n")
+    if (lang === "sh" && lines.length > 1 && lines.every(line => /^(?:npm |cd )/.test(line) && !line.endsWith("\\"))) {
+      return commandList(lines, zh)
+    }
+    return codeBlock(tokens[i].content, lang, zh)
+  }
   md.renderer.rules.table_open = () => '<div class="table"><table>'
   md.renderer.rules.table_close = () => "</table></div>"
+  const calloutTypes = {
+    TIP: ["tip", "Lightbulb", zh ? "小贴士" : "Tip"],
+    NOTE: ["note", "Info", zh ? "说明" : "Note"],
+    WARNING: ["warning", "TriangleAlert", zh ? "注意" : "Important"],
+  }
   const tokens = md.parse(src, {})
+  const stack = []
+  for (let i = 0; i < tokens.length; i++) {
+    const o = tokens[i]
+    if (o.type === "blockquote_open") {
+      const inline = tokens[i + 2]
+      const match = tokens[i + 1]?.type === "paragraph_open" && inline?.type === "inline"
+        ? inline.content.match(/^\[!(TIP|NOTE|WARNING|DETAILS)\](?:[ \t]+([^\n]+))?(?:\n([\s\S]*))?$/)
+        : null
+      if (match) {
+        const [, kind, customTitle, rest] = match
+        if (kind === "DETAILS") {
+          const summary = esc((customTitle || (zh ? "展开了解底层细节" : "Under the hood")).trim())
+          stack.push({ kind: "details", summary })
+        } else {
+          const [cls, ic, defaultLabel] = calloutTypes[kind]
+          const title = esc((customTitle || defaultLabel).trim())
+          stack.push({ kind: "callout", cls, ic, title })
+        }
+        if (rest && rest.trim()) {
+          inline.content = rest.trimStart()
+          if (inline.children?.length) {
+            const firstText = inline.children[0]
+            firstText.content = firstText.content.replace(/^\[!(?:TIP|NOTE|WARNING|DETAILS)\][^\n]*\n?/, "")
+            if (!firstText.content && inline.children[1]?.type === "softbreak") {
+              inline.children.splice(0, 2)
+            }
+          }
+        } else {
+          // Remove the empty marker paragraph (paragraph_open, inline, paragraph_close).
+          tokens.splice(i + 1, 3)
+        }
+        continue
+      }
+      stack.push(null)
+    } else if (o.type === "blockquote_close") {
+      o.meta = stack.pop() || null
+    }
+  }
+  // Pair blockquote_open with its matching meta by scanning forward.
+  const openStack = []
+  for (const o of tokens) {
+    if (o.type === "blockquote_open") openStack.push(o)
+    else if (o.type === "blockquote_close") {
+      const open = openStack.pop()
+      if (open && o.meta) open.meta = o.meta
+    }
+  }
+  md.renderer.rules.blockquote_open = (toks, idx) => {
+    const m = toks[idx].meta
+    if (!m) return "<blockquote>"
+    if (m.kind === "details") {
+      return `<details class="doc-details"><summary>${icon("ChevronRight", 16)}<span>${m.summary}</span></summary><div class="details-body">`
+    }
+    return `<aside class="callout callout-${m.cls}"><div class="callout-head">${icon(m.ic, 16)}<span>${m.title}</span></div><div class="callout-body">`
+  }
+  md.renderer.rules.blockquote_close = (toks, idx) => {
+    const m = toks[idx].meta
+    if (!m) return "</blockquote>"
+    return m.kind === "details" ? "</div></details>" : "</div></aside>"
+  }
   for (const [i, o] of tokens.entries()) {
     if (o.type === "heading_open" && o.tag !== "h1") {
       const title = tokens[i + 1].content.replaceAll("`", "")
@@ -160,6 +257,7 @@ ${[
   [
     t("Developers", "开发者"),
     [doc("quickstart"), start],
+    [doc("deploy"), t("Deploy to Cloudflare", "部署到 Cloudflare")],
     [doc("tasks"), "TypeScript SDK"],
     [doc("trigger-dev"), t("Migrate from Trigger.dev", "从 Trigger.dev 迁移")],
     [doc("http"), "HTTP API"],

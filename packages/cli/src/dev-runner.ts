@@ -1,13 +1,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 import {
+  INLINE_PAYLOAD_LIMIT_BYTES,
   PoolToRunnerMessageSchema,
   WorkflowWaitSchema,
   createPrefixedId,
   type ExecutePayload,
+  type PayloadRef,
   type PoolToRunnerMessage,
   type RunnerToPoolMessage,
   type StructuredTaskError,
@@ -15,7 +19,23 @@ import {
   type WorkflowWait,
 } from "@flaretask/protocol";
 import { loadProjectConfig } from "./config-loader.js";
+import { deployProjectRelease } from "./deployer.js";
 import { scanProjectTasks } from "./scanner.js";
+
+function resolveDevBootstrapScript(): string {
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const bundledCloudSupervisor = path.join(selfDir, "cloud", "supervisor.mjs");
+  if (fs.existsSync(bundledCloudSupervisor)) return bundledCloudSupervisor;
+  try {
+    return fileURLToPath(import.meta.resolve("@flaretask/runtime-supervisor/attempt-bootstrap"));
+  } catch {
+    const monorepoJs = path.resolve(selfDir, "../../../apps/runtime-supervisor/dist/attempt-bootstrap.js");
+    if (fs.existsSync(monorepoJs)) return monorepoJs;
+    const monorepoTs = path.resolve(selfDir, "../../../apps/runtime-supervisor/src/attempt-bootstrap.ts");
+    if (fs.existsSync(monorepoTs)) return monorepoTs;
+    throw new Error("Could not locate FlareTask attempt bootstrap module.");
+  }
+}
 
 export interface DevRunnerOptions {
   projectRoot: string;
@@ -84,10 +104,15 @@ export class DevPullRunner {
     const totalSlots = this.opts.slots ?? 4;
 
     const url = new URL(this.opts.controlPlaneWsUrl);
-    url.searchParams.set("token", this.opts.devToken);
+    url.searchParams.delete("token");
     url.searchParams.set("runnerId", this.runnerId);
 
-    const ws = new WebSocket(url.toString());
+    const tokenB64 = Buffer.from(this.opts.devToken, "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+    const ws = new WebSocket(url.toString(), ["flaretask.v2", `flaretask-auth.${tokenB64}`]);
     this.ws = ws;
 
     ws.addEventListener("open", () => {
@@ -189,244 +214,28 @@ export class DevPullRunner {
     });
 
     const controlPlaneHttpUrl = new URL(this.opts.controlPlaneWsUrl).origin.replace(/^ws/, "http");
-    const inlineRunner = `
-      const { AsyncLocalStorage } = require("node:async_hooks");
-      const crypto = require("node:crypto");
-      const { pathToFileURL } = require("node:url");
-      const fs = require("node:fs");
-      const path = require("node:path");
+    const bootstrapScriptPath = resolveDevBootstrapScript();
+    const tsxHref = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
-      function walkFiles(dir) {
-        const out = [];
-        if (!fs.existsSync(dir)) return out;
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          if (entry.name === "__tests__" || entry.name === "node_modules") continue;
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) out.push(...walkFiles(full));
-          else if (/\\.(ts|tsx|mts|js|mjs)$/.test(entry.name) && !entry.name.endsWith(".d.ts") && !/\\.(test|spec)\\./i.test(entry.name)) {
-            out.push(full);
-          }
-        }
-        return out;
+    const child = spawn(
+      process.execPath,
+      ["--import", tsxHref, bootstrapScriptPath, "--flaretask-attempt-bootstrap"],
+      {
+        cwd: this.opts.projectRoot,
+        env: {
+          ...process.env,
+        },
+        stdio: ["pipe", "pipe", "pipe", "ipc"],
       }
-
-      async function finish(result) {
-        await new Promise((resolve, reject) => {
-          process.send({ type: "attempt-result", result }, err => err ? reject(err) : resolve());
-        });
-        process.exitCode = result.ok ? 0 : 1;
-        if (process.connected) process.disconnect();
-        setTimeout(() => process.exit(process.exitCode), 250).unref();
-      }
-
-      (async () => {
-        const chunks = [];
-        for await (const chunk of process.stdin) chunks.push(chunk);
-        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        const cpHttp = process.env.TASK_DEV_CP_HTTP;
-        const dirs = JSON.parse(process.env.TASK_DEV_DIRS || '["./workers"]');
-
-        const ac = new AbortController();
-        process.on("SIGTERM", () => ac.abort(new Error("cancelled")));
-
-        const RUNTIME_STORE_SYMBOL = Symbol.for("@task-platform/sdk/runtime-store");
-        const als = new AsyncLocalStorage();
-        globalThis[RUNTIME_STORE_SYMBOL] = als;
-
-        const taskLogger = {
-          debug: (m, meta) => console.log("[debug]", m, meta ?? ""),
-          info: (m, meta) => console.log("[info]", m, meta ?? ""),
-          warn: (m, meta) => console.warn("[warn]", m, meta ?? ""),
-          error: (m, meta) => console.error("[error]", m, meta ?? ""),
-        };
-
-        const runtimeCtx = {
-          runId: payload.runId,
-          attemptId: payload.attemptId,
-          attemptNumber: payload.attemptNumber,
-          maxAttempts: payload.maxAttempts ?? 3,
-          releaseId: payload.releaseId,
-          idempotencyKey: payload.idempotencyKey,
-          attemptToken: payload.attemptToken,
-          workflowResumes: payload.workflowResumes,
-          controlPlaneUrl: cpHttp ?? "",
-          signal: ac.signal,
-          logger: taskLogger,
-        };
-
-        let matched = null;
-        for (const relDir of dirs) {
-          const files = walkFiles(path.resolve(process.cwd(), relDir));
-          for (const f of files) {
-            const mod = await import(pathToFileURL(f).href);
-            for (const val of Object.values(mod)) {
-              if (val && val.__kind === "task_platform_task" && val.id === payload.taskId) {
-                matched = val;
-                break;
-              }
-            }
-            if (matched) break;
-          }
-          if (matched) break;
-        }
-        if (!matched) throw new Error("Task not found locally: " + payload.taskId);
-
-        async function hydrate(ref, label) {
-          if (ref.kind === "inline") return ref.json;
-          if (!ref.presignedGetUrl) throw new Error("Missing signed download URL for R2 " + label);
-          const r2Res = await fetch(ref.presignedGetUrl, { signal: ac.signal });
-          if (!r2Res.ok) throw new Error("Failed hydrating R2 " + label + " (" + r2Res.status + ")");
-          const buf = Buffer.from(await r2Res.arrayBuffer());
-          if (crypto.createHash("sha256").update(buf).digest("hex") !== ref.sha256) {
-            throw new Error("R2 " + label + " SHA-256 mismatch");
-          }
-          return JSON.parse(buf.toString("utf8"));
-        }
-        const rawInput = await hydrate(payload.input, "input");
-
-        let validatedInput = rawInput;
-        if (matched.schema && typeof matched.schema.safeParse === "function") {
-          const parsed = matched.schema.safeParse(rawInput);
-          if (!parsed.success) {
-            const schemaErr = new Error("Schema validation failed: " + parsed.error.message);
-            schemaErr.__schemaFailed = true;
-            throw schemaErr;
-          }
-          validatedInput = parsed.data;
-        }
-
-        const ctx = {
-          runId: payload.runId,
-          attemptId: payload.attemptId,
-          attemptNumber: payload.attemptNumber,
-          maxAttempts: payload.maxAttempts ?? 3,
-          releaseId: payload.releaseId,
-          idempotencyKey: payload.idempotencyKey,
-          signal: ac.signal,
-          logger: taskLogger,
-          step: {
-            run: async (stepKey, fn) => {
-              const steps = payload.completedSteps ?? {};
-              if (Object.hasOwn(steps, stepKey)) return hydrate(steps[stepKey], "step");
-              const value = await fn();
-              if (cpHttp) {
-                const serialized = JSON.stringify(value ?? null);
-                const commit = await fetch(cpHttp + "/v1/attempts/step", {
-                  method: "POST",
-                  signal: ac.signal,
-                  headers: {
-                    "content-type": "application/json",
-                    authorization: "Bearer " + payload.attemptToken,
-                  },
-                  body: JSON.stringify({
-                    stepKey,
-                    output: {
-                      kind: "inline",
-                      json: value ?? null,
-                      sizeBytes: Buffer.byteLength(serialized, "utf8"),
-                    },
-                  }),
-                });
-                if (!commit.ok || !(await commit.json()).accepted) {
-                  throw new Error("Step commit rejected (" + commit.status + ")");
-                }
-              }
-              return value;
-            },
-          },
-          artifacts: {
-            upload: async (name, data, options) => {
-              const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
-              if (cpHttp) {
-                const upRes = await fetch(cpHttp + "/v1/artifacts/upload?name=" + encodeURIComponent(name), {
-                  method: "POST",
-                  headers: {
-                    "content-type": options?.contentType ?? "application/octet-stream",
-                    authorization: "Bearer " + payload.attemptToken,
-                  },
-                  body: buf,
-                });
-                if (upRes.ok) return await upRes.json();
-              }
-              return { id: "dev_" + name, r2Key: "dev/" + name, sha256: crypto.createHash("sha256").update(buf).digest("hex"), sizeBytes: buf.byteLength, contentType: options?.contentType ?? "application/octet-stream" };
-            },
-          },
-        };
-
-        try {
-          const outcome = await als.run(runtimeCtx, async () => {
-            if (typeof matched.onStartAttempt === "function") {
-              await matched.onStartAttempt({ payload: validatedInput, ctx });
-            }
-            const res = await matched.run(validatedInput, ctx);
-            const suspend = res?.[Symbol.for("@flaretask/workflow/suspend")];
-            if (suspend !== undefined) {
-              if (matched.workflow !== true || payload.workflowResumes === undefined) {
-                throw new Error("Only workflow runs may suspend");
-              }
-              return { ok: true, suspend };
-            }
-            if (typeof matched.onSuccess === "function") {
-              await matched.onSuccess({ payload: validatedInput, output: res, ctx });
-            }
-            return { ok: true, output: res };
-          });
-          await finish(outcome);
-        } catch (err) {
-          const isAbort = Boolean(err && typeof err === "object" && (err.__abortTaskRun === true || err.name === "AbortTaskRunError"));
-          let retryable = !ac.signal.aborted && !isAbort;
-          if (!isAbort && !ac.signal.aborted && typeof matched.catchError === "function") {
-            try {
-              const catchRes = await als.run(runtimeCtx, () => matched.catchError({ payload: validatedInput, error: err, ctx }));
-              if (catchRes && catchRes.skipRetrying === true) retryable = false;
-            } catch {}
-          }
-          if ((!retryable || payload.attemptNumber >= (payload.maxAttempts ?? 3)) && typeof matched.onFailure === "function") {
-            try {
-              await als.run(runtimeCtx, () => matched.onFailure({ payload: validatedInput, error: err, ctx }));
-            } catch {}
-          }
-          const e = err instanceof Error ? err : new Error(String(err));
-          await finish({
-            ok: false,
-            error: {
-              code: isAbort ? (err.code || "ABORT_TASK_RUN") : "TASK_ERROR",
-              message: e.message,
-              stack: e.stack,
-              retryable,
-            },
-          });
-        }
-      })().catch(async (err) => {
-        const schemaFailed = Boolean(err && err.__schemaFailed);
-        await finish({
-          ok: false,
-          error: {
-            code: schemaFailed ? "SCHEMA_VALIDATION_ERROR" : "TASK_ERROR",
-            message: err.message,
-            stack: err.stack,
-            retryable: !schemaFailed,
-          },
-        });
-      });
-    `;
-
-    const child = spawn(process.execPath, ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href, "-e", inlineRunner], {
-      cwd: this.opts.projectRoot,
-      env: {
-        ...process.env,
-        TASK_DEV_CP_HTTP: controlPlaneHttpUrl,
-        TASK_DEV_DIRS: JSON.stringify(this.resolvedDirs),
-      },
-      stdio: ["pipe", "pipe", "pipe", "ipc"],
-    });
+    );
 
     const active = { child, payload, cancelled: false };
     this.activeChildren.set(payload.attemptId, active);
     this.sendCapacity(totalSlots);
 
     // Resume history can exceed the OS environment limit. Keep it out of logs and
-    // use a separate IPC channel for the actual outcome, just like the supervisor.
+    // use a separate IPC channel for the actual outcome, sharing the exact compiled
+    // TypeScript `attempt-bootstrap` module used by RuntimeSupervisor & Docker runner.
     type Outcome = { ok: boolean; output?: unknown; suspend?: WorkflowWait; error?: StructuredTaskError };
     let outcome: Outcome | undefined;
     let spawnError: Error | undefined;
@@ -435,7 +244,15 @@ export class DevPullRunner {
     });
     child.once("error", (err) => { spawnError = err; });
     child.stdin?.on("error", (err) => { spawnError ??= err; });
-    child.stdin?.end(JSON.stringify(payload));
+    child.stdin?.end(
+      JSON.stringify({
+        payload,
+        scanDirs: this.resolvedDirs,
+        callbackBaseUrl: controlPlaneHttpUrl,
+        resultTransport: "ipc",
+        logFormat: "dev-pretty",
+      })
+    );
     child.stdout?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       process.stdout.write(`[${payload.taskId}:${payload.runId.slice(-6)}] ${text}`);
@@ -449,47 +266,63 @@ export class DevPullRunner {
     }, payload.timeoutSec * 1000);
     timeout.unref();
     child.on("close", (exitCode) => {
-      clearTimeout(timeout);
-      if (!this.activeChildren.delete(payload.attemptId)) return;
-      const { runId, attemptId, leaseId, slotId } = payload;
-      const ids = { runId, attemptId, leaseId, slotId };
-      const complete = { type: "complete", ...ids } as const;
-      if (active.cancelled) {
-        this.send({ type: "cancelAck", ...ids, terminated: true });
-      } else if (outcome?.ok && exitCode === 0) {
-        if (outcome.suspend !== undefined) {
-          const wait = WorkflowWaitSchema.safeParse(outcome.suspend);
-          if (wait.success && payload.workflowResumes !== undefined) {
-            this.send({ ...complete, ok: true, suspend: wait.data });
+      void (async () => {
+        clearTimeout(timeout);
+        if (!this.activeChildren.delete(payload.attemptId)) return;
+        const { runId, attemptId, leaseId, slotId } = payload;
+        const ids = { runId, attemptId, leaseId, slotId };
+        const complete = { type: "complete", ...ids } as const;
+        if (active.cancelled) {
+          this.send({ type: "cancelAck", ...ids, terminated: true });
+        } else if (outcome?.ok && exitCode === 0) {
+          if (outcome.suspend !== undefined) {
+            const wait = WorkflowWaitSchema.safeParse(outcome.suspend);
+            if (wait.success && payload.workflowResumes !== undefined) {
+              this.send({ ...complete, ok: true, suspend: wait.data });
+            } else {
+              this.send({
+                ...complete, ok: false,
+                error: { code: "INVALID_WORKFLOW_WAIT", message: "Invalid workflow suspension", retryable: false },
+              });
+            }
           } else {
+            const json = outcome.output ?? null;
+            const bytes = Buffer.from(JSON.stringify(json), "utf8");
+            let outputRef: PayloadRef = { kind: "inline", json, sizeBytes: bytes.byteLength };
+            if (bytes.byteLength > INLINE_PAYLOAD_LIMIT_BYTES && controlPlaneHttpUrl) {
+              const upRes = await fetch(`${controlPlaneHttpUrl}/v1/artifacts/upload?name=__output.json`, {
+                method: "POST",
+                headers: { "content-type": "application/json", authorization: `Bearer ${payload.attemptToken}` },
+                body: bytes,
+                signal: AbortSignal.timeout(15_000),
+              }).catch(() => null);
+              if (upRes?.ok) {
+                const up = (await upRes.json()) as { r2Key: string; sha256: string; sizeBytes: number; downloadUrl?: string };
+                outputRef = { kind: "r2", r2Key: up.r2Key, sha256: up.sha256, sizeBytes: up.sizeBytes, presignedGetUrl: up.downloadUrl };
+              }
+            }
             this.send({
-              ...complete, ok: false,
-              error: { code: "INVALID_WORKFLOW_WAIT", message: "Invalid workflow suspension", retryable: false },
+              ...complete,
+              ok: true,
+              output: outputRef,
             });
           }
+        } else if (outcome?.error && exitCode === 1) {
+          this.send({ ...complete, ok: false, error: { ...outcome.error, exitCode } });
         } else {
-          const json = outcome.output ?? null;
           this.send({
             ...complete,
-            ok: true,
-            output: { kind: "inline", json, sizeBytes: Buffer.byteLength(JSON.stringify(json), "utf8") },
+            ok: false,
+            error: {
+              code: exitCode === 137 ? "OOM_OR_SIGKILL" : "PROCESS_CRASH",
+              message: spawnError?.message ?? `Dev child process exited unexpectedly with code ${exitCode}`,
+              retryable: true,
+              exitCode: exitCode ?? 1,
+            },
           });
         }
-      } else if (outcome?.error && exitCode === 1) {
-        this.send({ ...complete, ok: false, error: { ...outcome.error, exitCode } });
-      } else {
-        this.send({
-          ...complete,
-          ok: false,
-          error: {
-            code: exitCode === 137 ? "OOM_OR_SIGKILL" : "PROCESS_CRASH",
-            message: spawnError?.message ?? `Dev child process exited unexpectedly with code ${exitCode}`,
-            retryable: true,
-            exitCode: exitCode ?? 1,
-          },
-        });
-      }
-      this.sendCapacity(totalSlots);
+        this.sendCapacity(totalSlots);
+      })();
     });
   }
 
@@ -517,4 +350,241 @@ export class DevPullRunner {
 
 export function resolveWorkersDir(cwd: string): string {
   return path.resolve(cwd, "workers");
+}
+
+export interface EmbeddedDevServerOptions {
+  projectRoot: string;
+  port?: number;
+  writeEnvPath?: string;
+  openBrowser?: boolean;
+  watchFiles?: boolean;
+  once?: boolean;
+  log?: (msg: string) => void;
+}
+
+export interface EmbeddedDevServerHandle {
+  origin: string;
+  apiKey: string;
+  projectId: string;
+  environment: string;
+  releaseId: string;
+  close(): Promise<void>;
+}
+
+function writeLocalEnvFile(projectRoot: string, relOrAbsPath: string, origin: string, apiKey: string): string {
+  const dest = path.resolve(projectRoot, relOrAbsPath);
+  const existing = fs.lstatSync(dest, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink !== 1)) {
+    throw new Error("Choose a regular env file, not a directory or link.");
+  }
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const envBlock = `TASK_PLATFORM_API_URL=${origin}\nTASK_PLATFORM_API_KEY=${apiKey}\n`;
+  let next = envBlock;
+  if (existing) {
+    const lines = fs.readFileSync(dest, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*(?:export\s+)?TASK_PLATFORM_API_(?:URL|KEY)\s*=/.test(line));
+    while (lines.length > 0 && !lines[lines.length - 1]) lines.pop();
+    next = (lines.length > 0 ? lines.join("\n") + "\n" : "") + envBlock;
+  }
+  const tmp = `${dest}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, next, { flag: "wx", mode: 0o600 });
+  fs.renameSync(tmp, dest);
+  return dest;
+}
+
+function openBrowserUrl(url: string, log: (msg: string) => void): void {
+  const [cmd, ...args] =
+    process.platform === "win32"
+      ? ["rundll32.exe", "url.dll,FileProtocolHandler", url]
+      : process.platform === "darwin"
+        ? ["open", url]
+        : ["xdg-open", url];
+  const child = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true });
+  child.on("error", () => log("Open the Dashboard link above in your browser."));
+  child.unref();
+}
+
+/**
+ * Universal Embedded Local Dev Server (`npx flaretask dev`):
+ * Works inside ANY existing Next.js, Hono, Express, or standalone TypeScript project!
+ * - Boots an embedded local Control Plane (Miniflare + D1 + R2 + Queues + 5 SQLite DOs) + Node Supervisor
+ * - Binds a deterministic loopback port (default 8787, falling back cleanly if busy) & persistent local API key
+ * - Scans & deploys tasks directly in-process without needing `trigger.ts` or any Cloudflare account
+ * - Hot-reloads updated task code on file save WITHOUT firing accidental task runs on Ctrl+S
+ */
+export async function startEmbeddedDevServer(
+  options: EmbeddedDevServerOptions
+): Promise<EmbeddedDevServerHandle> {
+  const projectRoot = path.resolve(options.projectRoot);
+  const log = options.log ?? console.log;
+  const { config } = await loadProjectConfig(projectRoot);
+  const projectId = process.env.TASK_PLATFORM_PROJECT_ID ?? config.project ?? "proj_demo";
+  const environment = process.env.TASK_PLATFORM_ENV ?? "dev";
+
+  const flaretaskDir = path.join(projectRoot, ".flaretask");
+  const storageDir = options.once
+    ? fs.mkdtempSync(path.join(os.tmpdir(), "flaretask-dev-once-"))
+    : path.join(flaretaskDir, "local");
+  const lockFile = path.join(flaretaskDir, "session.lock");
+
+  if (!options.once) {
+    fs.mkdirSync(flaretaskDir, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(flaretaskDir).isSymbolicLink()) {
+      throw new Error("Use a project-owned .flaretask directory.");
+    }
+    try {
+      fs.writeFileSync(lockFile, String(process.pid), { flag: "wx", mode: 0o600 });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw err;
+      const pid = Number(fs.readFileSync(lockFile, "utf8").trim());
+      let alive = false;
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch (killErr) {
+          if ((killErr as NodeJS.ErrnoException).code !== "ESRCH") alive = true;
+        }
+      }
+      if (alive) {
+        throw new Error("A local FlareTask dev session is already running in this project.");
+      }
+      fs.unlinkSync(lockFile);
+      fs.writeFileSync(lockFile, String(process.pid), { flag: "wx", mode: 0o600 });
+    }
+  }
+
+  let localModuleHref: string;
+  try {
+    localModuleHref = import.meta.resolve("@flaretask/local/dist/index.mjs");
+  } catch {
+    localModuleHref = pathToFileURL(path.resolve(projectRoot, "packages/local/dist/index.mjs")).href;
+  }
+
+  const { startLocalPlatform } = (await import(localModuleHref)) as {
+    startLocalPlatform: (
+      root: string,
+      opts?: { port?: number; strictPort?: boolean; persistentKey?: boolean; projectId?: string; environment?: string }
+    ) => Promise<{ origin: string; key: string; close: () => Promise<void> }>;
+  };
+
+  let platform: { origin: string; key: string; close: () => Promise<void> } | undefined;
+  const watchers: fs.FSWatcher[] = [];
+  let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+
+  async function cleanup(): Promise<void> {
+    if (closed) return;
+    closed = true;
+    if (reloadTimer) clearTimeout(reloadTimer);
+    for (const w of watchers) w.close();
+    watchers.length = 0;
+    try {
+      await platform?.close();
+    } finally {
+      if (!options.once) {
+        try { fs.unlinkSync(lockFile); } catch {}
+      } else {
+        fs.rmSync(storageDir, { recursive: true, force: true, maxRetries: 4 });
+      }
+    }
+  }
+
+  try {
+    platform = await startLocalPlatform(storageDir, {
+      port: options.port ?? 8787,
+      strictPort: options.port !== undefined,
+      persistentKey: !options.once,
+      projectId,
+      environment,
+    });
+
+    const publishTasks = async () => {
+      const latestCfg = (await loadProjectConfig(projectRoot)).config;
+      return deployProjectRelease({
+        projectRoot,
+        projectId,
+        environment,
+        dirs: latestCfg.dirs,
+        apiUrl: platform!.origin,
+        apiKey: platform!.key,
+        targetPlatform: "host",
+        setAsDefault: true,
+      });
+    };
+
+    const initial = await publishTasks();
+    if (options.writeEnvPath) {
+      const written = writeLocalEnvFile(projectRoot, options.writeEnvPath, platform.origin, platform.key);
+      log(`[flaretask dev] Wrote local TASK_PLATFORM_API_URL and TASK_PLATFORM_API_KEY to ${written}`);
+    }
+
+    const dashboardUrl = `${platform.origin}/console#flaretask-local=${encodeURIComponent(platform.key)}`;
+    log(`FlareTask local dev server  /  No Cloudflare account or Docker required`);
+    log(`  Local API:  ${platform.origin}`);
+    log(`  Project:    ${projectId} (${environment})`);
+    log(`  Tasks (${initial.taskCount}): ${initial.manifest.tasks.map((t) => t.id).join(", ")}`);
+    log(`  Release:    ${initial.releaseId}`);
+    log(`  Dashboard:  ${dashboardUrl}`);
+    if (!options.writeEnvPath && !options.once) {
+      log(`  App setup:  npx flaretask dev --write-env .env.local`);
+    }
+
+    if (options.openBrowser && !options.once && process.stdout.isTTY && !process.env.CI) {
+      openBrowserUrl(dashboardUrl, log);
+    }
+
+    if (!options.once && options.watchFiles !== false) {
+      const watchRoots = new Set<string>();
+      for (const relDir of config.dirs) {
+        const abs = path.resolve(projectRoot, relDir);
+        if (fs.existsSync(abs)) watchRoots.add(abs);
+      }
+      let activePublish = Promise.resolve();
+      const triggerReload = () => {
+        if (closed) return;
+        if (reloadTimer) clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => {
+          activePublish = activePublish
+            .then(async () => {
+              if (closed) return;
+              const next = await publishTasks();
+              if (!next.reusedExisting) {
+                log(`[flaretask dev] Reloaded ${next.taskCount} task(s) -> ${next.releaseId}`);
+              }
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.error(`[flaretask dev] Reload failed: ${msg}`);
+            });
+        }, 250);
+      };
+
+      for (const dirToWatch of watchRoots) {
+        watchers.push(fs.watch(dirToWatch, { recursive: true }, triggerReload));
+      }
+      watchers.push(
+        fs.watch(projectRoot, (_, filename) => {
+          if (filename && /^task\.config\.(ts|mts|mjs|js|json)$/.test(filename)) {
+            triggerReload();
+          }
+        })
+      );
+      log(`Watching ${[...watchRoots].map((d) => path.relative(projectRoot, d) || ".").join(", ")} for task changes (saves hot-reload without auto-triggering runs).`);
+    }
+
+    return {
+      origin: platform.origin,
+      apiKey: platform.key,
+      projectId,
+      environment,
+      releaseId: initial.releaseId,
+      close: cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }

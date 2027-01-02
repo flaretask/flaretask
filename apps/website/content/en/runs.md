@@ -1,124 +1,121 @@
-# Manage runs
+# Check status & results
 
-A single run can have multiple attempts. Use `runs.retrieve` for current status, `runs.wait` for the final result, and `runs.list` to search across runs.
+Once `tasks.trigger(...)` gives you a `runId`, you have two easy ways to check progress and read the returned output:
+- **`runs.retrieveOutput(runId)`** (or **`runs.retrieve(runId)`**) — Non-blocking status check (`retrieveOutput` also downloads and SHA-256-verifies outputs larger than `128 KiB` from R2 automatically). Best for **web pages and Next.js Server Actions** polling progress every 1–2 seconds.
+- **`runs.wait(runId)`** (or **`tasks.triggerAndWait(...)`**) — Waits via event-driven long-polling until the job finishes and returns the unwrapped output directly. Best for **scripts, CLI tools or short backend flows**.
 
-## Inspect one run
+## 1. Poll current status (`runs.retrieveOutput` & `runs.retrieve`)
 
-These examples use the [default server client](./trigger). Keep the complete `runId` from `trigger` and pass it to the API unchanged.
+Use `runs.retrieveOutput(runId)` in an API route or Server Action to check a run’s current state and read its unwrapped output (whether small inline JSON or a `>128 KiB` R2 payload) once `status === "succeeded"`:
 
 ```ts
 import { runs } from "@flaretask/sdk"
 
-export async function inspect(runId: string) {
-  const run = await runs.retrieve(runId)
-  if (run.output?.kind === "inline") return run.output.json
-  if (run.output?.kind === "r2") return { sizeBytes: run.output.sizeBytes }
-  return { status: run.status, attempts: run.attemptCount, code: run.error?.code }
+export async function checkRun(runId: string) {
+  const { run, status, output, error } = await runs.retrieveOutput(runId)
+
+  return {
+    status,
+    attempts: run.attemptCount,
+    output,
+    error: error?.message ?? null,
+  }
 }
 ```
 
-Details include `taskId`, `releaseId`, `projectId`, `environment`, `pool`, `queueName`, `concurrencyKey`, `parentRunId`, `tags`, `attemptCount`, and `maxAttempts`. The fields `createdAtMs`, `updatedAtMs`, and `scheduledForMs` use millisecond timestamps. `output` holds an inline JSON value or an object storage reference, and is `null` until output is available.
+*(Need raw metadata without downloading large R2 outputs yet? Call `const run = await runs.retrieve(runId)` first, and pass `runs.retrieveOutput(run)` later when you want the payload.)*
 
-| Status | Meaning |
-| --- | --- |
-| `waiting_release` | Accepted and waiting for the requested release |
-| `scheduled` | Waiting for a future start time |
-| `queued` | Waiting for capacity or a concurrency slot |
-| `leased` | Assigned to a runner and awaiting acknowledgment |
-| `running` | The runner has acknowledged the attempt |
-| `waiting` | A workflow is suspended with no active runner lease |
-| `retry_wait` | Waiting for another attempt |
-| `cancelling` | Cancellation requested and termination pending |
-| `succeeded`, `failed`, `cancelled` | The three terminal states |
+### Understanding run statuses
 
-## Inspect a waiting workflow
+Most runs go straight from `queued` → `leased` → `running` → `succeeded`:
 
-Find suspended runs with `runs.list({ status: "waiting" })`, then call `runs.retrieve(runId)` for current details. A [workflow](./workflows) includes `workflow: true`. While waiting, `waitDeadlineMs` is the deadline in Unix milliseconds or `null` for an open-ended wait.
+| Status | Is it finished? | Plain-English meaning |
+| --- | --- | --- |
+| `scheduled` | No | Waiting for a future `delay` or `runAt` start time |
+| `queued` | No | Ready to run, waiting for a free container or queue slot |
+| `leased` | No | Assigned to a container that is starting up |
+| `running` | No | Actively executing your `run()` function right now |
+| `retry_wait` | No | Last attempt failed; waiting a few seconds before retrying |
+| `waiting` | No | A [workflow](./workflows) is paused for a timer, webhook or approval (uses zero container slots) |
+| `cancelling` | No | Stop signal sent; waiting for the process to exit |
+| `waiting_release` | No | Waiting for a newly deployed release to finish preparing |
+| **`succeeded`** | **Yes** | Completed successfully—`run.output` is ready |
+| **`failed`** | **Yes** | All retry attempts exhausted (or `AbortTaskRunError` / invalid schema)—check `run.error` |
+| **`cancelled`** | **Yes** | Stopped via `runs.cancel(runId)` or the Dashboard |
 
-| `waitingFor.kind` | Additional fields |
-| --- | --- |
-| `sleep` | `key` and the earliest wake time `untilMs` |
-| `event` | `key`, `name`, optional `timeoutMs` and `approval: true` for a human decision |
-| `child` | `key` and the child `runId`. Inspect that child for its current state |
+*(Run details stay hot in the scheduler for 7 days and remain queryable—including full inline or R2-signed `output`, `concurrencyKey` and `parentRunId`—from the D1 archive index for up to 30 days.)*
 
-From a server with `runs:write`, call `runs.sendEvent(runId, name, data, { idempotencyKey, waitKey })` or `client.sendEvent` with the same arguments. Pass the original `waitingFor.key` as `waitKey` to target that exact wait. Omit it to allow [early delivery](./http-runs). A wake keeps the same run ID and `attemptCount`. Calling `runs.replay` explicitly creates a new run with a separate history.
+## 2. Wait for the final output (`runs.wait` & `triggerAndWait`)
 
-## Wait for a result
-
-`runs.wait` long-polls the same ID. On success the SDK unwraps inline output or fetches JSON from object storage using a signed URL. The generic only affects the TypeScript type.
+When writing a script, backend worker or test where you just want to `await` the final answer—including automatic download of large `>128 KiB` R2 outputs—use `runs.wait`:
 
 ```ts
 import { runs, type TaskOutput } from "@flaretask/sdk"
 import type { summary } from "./workers/report"
 
-export async function readReport(runId: string) {
+export async function waitForMean(runId: string) {
   const result = await runs.wait<TaskOutput<typeof summary>>(runId, {
-    pollTimeoutSec: 10,
     maxWaitMs: 60_000,
-    signal: AbortSignal.timeout(65_000),
   })
-  if (result.ok) return result.output.mean
-  throw new Error(result.error.code + " " + result.error.message)
-}
-```
 
-- `pollTimeoutSec` controls one poll and defaults to 20 seconds. The SDK clamps it to 1–30 seconds. The current server waits up to 25 seconds per request.
-- `maxWaitMs` limits total waiting time. The default is unlimited. The deadline covers polling, response reads and output downloads. For `triggerAndWait` it starts after the server returns the run ID.
-- `signal` can interrupt polling. The remote run continues when you stop waiting.
-
-A failed or cancelled run returns `{ ok: false, id, runId, error }`. The error includes `code`, `message`, and `retryable`, with optional `stack` and `exitCode`. Network failures, timeouts, and output download errors throw exceptions. You can still look up the original ID.
-
-## Filter and paginate
-
-`runs.list` uses an asynchronously updated index that can miss intermediate states. A search limited to `scheduled` sorts by scheduled time, earliest first. Other searches sort by creation time, newest first. Use `retrieve` to confirm an individual run's state.
-
-```ts
-import { runs } from "@flaretask/sdk"
-
-const filter = { taskId: "report.summary", tag: "report" }
-const page = await runs.list({ ...filter, pageSize: 20 })
-if (page.nextCursor) {
-  const next = await runs.list({ ...filter, pageSize: 20, cursor: page.nextCursor })
-  console.log(next.data.map(run => run.id))
-}
-
-for await (const run of runs.list({
-  ...filter,
-  status: ["DELAYED", "QUEUED"],
-  pageSize: 25,
-  limit: 100,
-})) {
-  console.log(run.taskIdentifier, run.delayedUntil?.toISOString(), run.tags)
-}
-```
-
-`status` accepts one status or an array. Supported aliases include `DELAYED`, `QUEUED`, `EXECUTING`, `COMPLETED`, `FAILED`, `CANCELED`, and `CANCELLED`. Results always use lowercase states. `tag` matches one exact tag.
-
-Using `await` returns `{ data, nextCursor }`. For a single page, `pageSize` takes precedence over `limit`. Pages default to 50 entries and allow up to 200. Start a new query with `cursor` to advance. Calling `nextPage()` repeatedly on the same query reuses its first request. The `for await` form advances automatically, with `limit` setting the maximum total. Deduplicate by `id` when processing changing results across pages.
-
-In a list item, `createdAt` and `updatedAt` are `Date` objects. `delayedUntil` is a `Date` or `null`. The list provides `errorCode`. Retrieve the run for full error details and output.
-
-## Cancel and replay
-
-```ts
-import { runs } from "@flaretask/sdk"
-
-export async function stop(runId: string) {
-  const current = await runs.cancel(runId)
-  if (current.status === "cancelling") {
-    await runs.wait(runId, { maxWaitMs: 30_000 })
+  if (result.ok) {
+    return result.output.mean
   }
-  return (await runs.retrieve(runId)).status
-}
-
-export async function replay(runId: string) {
-  const next = await runs.replay(runId)
-  return next.runId
+  throw new Error(`${result.error.code}: ${result.error.message}`)
 }
 ```
 
-Cancelling a finished run returns its existing terminal state. Cancellation cannot recall sent email or undo completed writes.
+- You can also combine trigger + wait in one call with `await tasks.triggerAndWait<typeof summary>("report.summary", { rows: [2, 3] }, { maxWaitMs: 60_000 })`.
+- If `maxWaitMs` or an `AbortSignal` (`signal`) stops your local wait early, the task continues running safely on Cloudflare and you can check the same `runId` later.
+- Inside a [`workflow()`](./workflows), always use `await ctx.run(childTask, input)` instead of `triggerAndWait` so the parent frees its container slot while waiting!
 
-**Replay creates a new run.** By default it reuses the input, task, release, pool, queue, concurrency key and tags. Use `runs.replay(runId, { releaseMode: "latest" })` to target the current default release. Pass `input` to replace the entire payload, for example `runs.replay(runId, { input: { rows: [4, 8] } })`. Check for prior side effects first.
+## 3. List and filter runs (`runs.list`)
 
-The equivalent client methods are `client.getRun` or `client.retrieveRun`, `client.waitForRun`, `client.listRuns`, `client.cancelRun`, and `client.replayRun`. Pass a run-scoped read token to `retrieve(runId, { publicAccessToken })`. Cancellation and replay require project credentials.
+Search recent runs by `taskId`, `status` or `tag`—either one page at a time or with `for await` auto-pagination:
+
+```ts
+import { runs } from "@flaretask/sdk"
+
+// Fetch the 20 newest failed runs for one task
+const page = await runs.list({
+  taskId: "email.welcome",
+  status: ["failed"],
+  pageSize: 20,
+})
+console.log(page.data.map(r => ({ id: r.id, errorCode: r.errorCode })))
+
+// Or stream up to 100 runs matching a tag
+for await (const item of runs.list({ tag: "customer:acme", limit: 100 })) {
+  console.log(item.id, item.status, item.createdAt.toISOString())
+}
+```
+
+*(Because `runs.list` queries an asynchronous search index, always call `runs.retrieve(runId)` when you need instantaneous state on one specific run.)*
+
+## 4. Cancel or replay a run
+
+```ts
+import { runs } from "@flaretask/sdk"
+
+// Stop an active or queued run
+await runs.cancel(runId)
+
+// Create a brand-new run with the original input against your latest deployed code
+const replayed = await runs.replay(runId, { releaseMode: "latest" })
+console.log("New run ID:", replayed.runId)
+```
+
+- **Cancel** sends an abort signal to `ctx.signal` and prevents further retries (already-completed runs simply return their existing status).
+- **Replay** always creates a **new `runId`**. Pass `{ releaseMode: "latest" }` to run against newly deployed bug fixes, or pass `{ input: { rows: [4, 8] } }` to replace the original payload.
+
+> [!DETAILS] Advanced: waking a paused workflow with `runs.sendEvent`
+> When a [workflow](./workflows) pauses at `ctx.waitForEvent("paid")` or `ctx.waitForApproval("publish")`, your webhook route or admin endpoint can wake it up with `runs.sendEvent`:
+>
+> ```ts
+> // From a verified Stripe webhook handler:
+> await runs.sendEvent(runId, "paid", { invoiceId: "inv_123" }, {
+>   idempotencyKey: stripeEventId,
+> })
+> ```
+>
+> For human approvals (`ctx.waitForApproval`), pass `true` or `false` as the data together with `waitKey: run.waitingFor.key`—see [Workflows & approvals](./workflows).

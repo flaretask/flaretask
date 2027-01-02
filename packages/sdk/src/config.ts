@@ -31,7 +31,7 @@ export interface TaskPlatformConfig {
   project?: string;
   /** Directories scanned for `task()`, `schemaTask()`, and `schedules.task()` definitions. */
   dirs?: string[];
-  /** Default runtime profile (`node22-slim`, `node22-media`, `node22-browser`). */
+  /** Default runtime profile (`node24-slim`, `node22-slim`, `node22-media`, `node22-browser`). */
   runtime?: RuntimeProfile;
   /** Default compute tier (`lite`, `basic`, `standard-1`..`standard-4`). */
   machine?: MachinePreset;

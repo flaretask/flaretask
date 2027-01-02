@@ -769,6 +769,26 @@ pre code {
   padding: 19px 22px;
   line-height: 1.4;
 }
+article .command-list pre {
+  padding: 4px 10px 4px 18px;
+}
+.command-row {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  width: 100%;
+  gap: 8px;
+  align-items: center;
+  vertical-align: middle;
+  white-space: pre-wrap;
+  min-height: 44px;
+}
+.command-row + .command-row {
+  border-top: 1px solid #26293b;
+}
+.command-row [data-copy] {
+  height: 36px;
+  width: 36px;
+}
 .install-line.block {
   width: fit-content;
   max-width: 100%;
@@ -1350,6 +1370,92 @@ article blockquote {
   margin: 1.6em 0;
   padding: 1px 22px;
   background: #ff8a500b;
+}
+.callout,
+.doc-details {
+  margin: 1.5em 0;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #121525;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.callout {
+  padding: 14px 18px;
+}
+.callout-tip {
+  border-color: #265948;
+  background: #11221f;
+}
+.callout-note {
+  border-color: #2d4268;
+  background: #111a2b;
+}
+.callout-warning {
+  border-color: #6b4328;
+  background: #221612;
+}
+.callout-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.callout-tip .callout-head {
+  color: #6ee7b7;
+}
+.callout-note .callout-head {
+  color: #93c5fd;
+}
+.callout-warning .callout-head {
+  color: #fdba74;
+}
+.callout-body > p:first-child,
+.details-body > p:first-child {
+  margin-top: 0;
+}
+.callout-body > :last-child,
+.details-body > :last-child {
+  margin-bottom: 0;
+}
+.callout-body p,
+.details-body p {
+  font-size: 15px;
+  line-height: 1.65;
+}
+.doc-details summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 18px;
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 560;
+  color: #e4e7f5;
+  list-style: none;
+  user-select: none;
+}
+.doc-details summary::-webkit-details-marker {
+  display: none;
+}
+.doc-details summary:hover {
+  color: var(--orange);
+}
+.doc-details summary svg {
+  color: var(--orange);
+  transition: transform 0.18s ease;
+}
+.doc-details[open] summary svg {
+  transform: rotate(90deg);
+}
+.details-body {
+  padding: 2px 18px 16px;
+  border-top: 1px solid #23273a;
+}
+.details-body > :first-child {
+  margin-top: 14px;
 }
 .doc-links,
 .pager {

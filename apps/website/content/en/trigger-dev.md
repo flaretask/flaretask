@@ -1,16 +1,24 @@
-# Migrate a task from Trigger.dev
+# Migrate from Trigger.dev
 
-Start with one job whose output you can compare without sending messages, charging customers or changing production data. Keep the existing schedule and callers in place until you have checked the FlareTask result.
+FlareTask intentionally uses familiar TypeScript primitives (`task`, `schemaTask`, `queue`, `schedules.task`, `tasks.trigger`, `runs.retrieve`), so moving an existing Trigger.dev v3 job onto your own Cloudflare account usually takes just a few small edits.
 
-## Run a reference case
+## 1. Concept & API mapping cheat sheet
 
-Follow the [quickstart](./quickstart) to create a separate TypeScript project with `npm create flaretask@latest my-jobs`. Run `npm run dev` inside `my-jobs`, then open the Dashboard link from the terminal. For `report.summary` with rows `[2, 3]`, verify that the mean is `"2.50"`.
+| Trigger.dev v3 pattern | FlareTask equivalent | Key difference to check |
+| --- | --- | --- |
+| `task({ id, run })` | `task({ id, run })` from `@flaretask/sdk` | Identical shape; `ctx` is passed as the second argument `run(payload, ctx)` |
+| `schemaTask({ id, schema, run })` | `schemaTask({ id, schema, run })` | Supports both Zod 3 and Zod 4 |
+| `queue({ name, concurrencyLimit })` | `queue({ name, concurrencyLimit })` | Identical! Add `concurrency: { key: fn, limit }` on the task for per-customer limits |
+| `schedules.task({ id, cron, run })` | `schedules.task({ id, cron: { pattern, timezone }, run })` | Declarative Cron synced automatically on `flaretask deploy` |
+| `tasks.trigger<typeof myTask>(id, payload)` | `tasks.trigger<typeof myTask>(id, payload, options)` | Returns `{ id, runId, releaseId, deduplicated }` |
+| `myTask.triggerAndWait(payload)` | **`await ctx.run(childTask, payload)`** inside a [`workflow()`](./workflows) *(or `triggerAndWait` in a regular `task`)* | `workflow()` + `ctx.run` frees the parent container slot while waiting! |
+| `wait.for({ hours: 24 })` / waitpoints | **`await ctx.sleep("24h")`**, **`ctx.waitForEvent`**, **`ctx.waitForApproval`** in `workflow()` | Checkpointed in Cloudflare Durable Objects with zero idle container cost |
+| `AbortTaskRunError` / `retry.onThrow` | `AbortTaskRunError` / `retry.onThrow` from `@flaretask/sdk` | Identical imports and behavior |
+| Trigger.dev Cloud environment variables | [FlareTask runtime secrets](./secrets) (`npm run dashboard` → **Secrets** or `flaretask secrets sync`) | Encrypted in your own Cloudflare D1 database |
 
-List the old task's ID, input schema, output, time limit, retry policy, queue, secrets, schedules and callers. Identify any steps that send external requests. Move the calculation into a plain TypeScript function so you can test both handlers against the same inputs.
+## 2. Side-by-side task port example
 
-## Port a handler
-
-For a report task, replace `workers/report.ts` in the starter with the following implementation. Keep the export name and ID so the existing `trigger.ts` can call it. The example adds a queue and an explicit retry budget.
+Start with a non-destructive task whose output you can compare before switching production traffic. Inside a FlareTask project (`npm create flaretask@latest my-jobs` or your app’s `workers/` folder), port the handler by swapping the package import to `@flaretask/sdk`:
 
 ```ts
 import { queue, schemaTask } from "@flaretask/sdk"
@@ -35,48 +43,32 @@ export const summary = schemaTask({
 })
 ```
 
-Save and check the new run. Try `rows: []` in `trigger.ts` and verify `SCHEMA_VALIDATION_ERROR` in the Dashboard. Restore the original input. For a one-shot check after closing the local session, run `npm run typecheck` and `npm run demo`.
+Test it locally first with `npm run dev` (and run `npm run tour` if you want to preview batches, retries, cancellations and approvals locally), then deploy to your Cloudflare account with `npm run deploy`.
 
-## Map the behavior you use
+## 3. Update your server caller
 
-| Existing behavior | FlareTask equivalent and what to verify |
-| --- | --- |
-| Task registration | Export `task`, `schemaTask` or `workflow` from a configured directory. Use literal IDs. Confirm discovery with `npm run scan` |
-| Submit from server code | Use `tasks.trigger<typeof summary>("report.summary", input, options)`. Store the returned `runId` with your business record |
-| Submit a batch | Submit a bounded group of independent triggers with a key per item. Persist each accepted ID so a partial failure can be retried safely |
-| Wait for a child | In a [workflow](./workflows), use `await ctx.run(child, input)` to release capacity. An ordinary task using `triggerAndWait` holds its slot and can block a child sharing a one-slot queue |
-| Pause for a timer or approval | Use workflow operations `ctx.sleep`, `ctx.waitForEvent` and `ctx.waitForApproval`. Keep waits sequential and outside steps. Use the original wait key when approving |
-| Concurrency by customer | Set a limit and pass `concurrencyKey` explicitly at submission. [Queue limits](./queues) apply per scheduler shard |
-| Cron | Declare [schedules](./schedules) with the intended time zone. Check the next firing time after promoting the release |
-| Failures | Count the initial attempt in `maxAttempts`. Check the time limit, backoff and cancellation behavior against the old policy |
-| Monitor progress | Use [run detail](./runs), `runs.wait` or the [Dashboard](./dashboard). Translate status strings explicitly in your application |
-
-Run `npm run tour` to see a batch, retries, a cancelled job and an approval. The daily handler runs manually during the tour. Verify the actual schedule independently.
-
-## Move a caller
-
-Publish the task to a test environment. Configure the [server SDK](./trigger) with its own URL and key. For the starter's deployment, set `TASK_PLATFORM_RELEASE_ID` to the ID in `.flaretask/release.json`. Keep the project key on the server.
+Install `@flaretask/sdk` on your web server (supports Node.js 20, 22 and 24), set `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` from `npm run env`, and update the import:
 
 ```ts
 import { tasks } from "@flaretask/sdk"
 import type { summary } from "./workers/report"
 
-export async function submitReport(id: string, revision: number, rows: number[]) {
+export async function submitReport(reportId: string, revision: number, rows: number[]) {
   const run = await tasks.trigger<typeof summary>(
     "report.summary",
     { rows },
-    { idempotencyKey: "report:" + id + ":" + revision, idempotencyKeyTTL: "24h" },
+    {
+      idempotencyKey: `report:${reportId}:v${revision}`,
+      idempotencyKeyTTL: "24h",
+    },
   )
   return run.runId
 }
 ```
 
-Use a new revision when input changes. Each system tracks its own idempotency keys and run IDs. For writes, also enforce uniqueness at the destination using a business ID shared by both implementations.
+## 4. Safe cutover checklist
 
-## Cut over and roll back
-
-1. Compare results for valid, invalid and repeated requests. Test an intentional failure and a cancellation. Compare expected external effects with recorded effects.
-2. Provision [runtime secrets](./secrets) for the target pool. Check the release, queue limits and permissions in an isolated environment.
-3. Route a small group of new requests to FlareTask. Keep a record of which system owns each request. Let existing runs and approvals finish where they started.
-4. For scheduled work, stop the previous schedule before enabling the replacement. Verify the next occurrence and account for any missed interval.
-5. If needed, route new requests back. Reconcile in-flight work before resubmitting anything. A [release rollback](./deployment) affects new runs and cannot reverse external writes.
+1. **Sync runtime secrets first**: Upload any API keys or `DATABASE_URL` your task needs in `npm run dashboard` → **Secrets** (or `npx flaretask secrets sync --env-file .env.tasks --pools cloudflare`).
+2. **Convert long sleeps or approvals to `workflow()`**: If an existing job uses multi-hour waits or child task orchestration, change `task({ ... })` to [`workflow({ ... })`](./workflows) and replace `wait.for` / `triggerAndWait` with `ctx.sleep` / `ctx.run` so paused runs release container capacity.
+3. **Cut over callers gradually**: Let existing in-flight runs finish on Trigger.dev while routing new submissions to FlareTask.
+4. **Switch Cron schedules once**: Disable the old Trigger.dev schedule right before enabling the replacement Cron task on FlareTask, then confirm `next_fire_ms` in the **Schedules** tab of `npm run dashboard`.

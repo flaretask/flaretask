@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { endpoint, handleOperation, taskTarget } from "../packages/cli/src/operations.js";
+import { endpoint, handleOperation, resolveTaskTarget, taskTarget } from "../packages/cli/src/operations.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -59,5 +62,60 @@ describe("CLI routing and safer defaults", () => {
     expect(fetch).toHaveBeenCalledWith("https://jobs.example.invalid/v1/runs/" + id + "/replay",
       expect.objectContaining({body:JSON.stringify({input:null,releaseMode:"latest"}), redirect:"error"}));
     expect(log.mock.calls[0]?.[0]).toContain(id);
+  });
+
+  it("auto-discovers a completed guided deployment in .flaretask when TASK_PLATFORM_* env vars are unset", async () => {
+    for (const k of ["API_URL", "API_KEY", "ENV", "PROJECT_ID"]) vi.stubEnv("TASK_PLATFORM_" + k, undefined);
+    const root = mkdtempSync(join(process.cwd(), "tests", "cli-guided-"));
+    try {
+      const sha = (input: string) => createHash("sha256").update(input).digest("hex");
+      const dir = join(root, ".flaretask", ".local-data", "cloud", "production");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const nonce = "a1b2c3d4e5f6";
+      const base = `ft-production-${nonce}`;
+      const key = "1".repeat(64);
+      const signing = "2".repeat(64);
+      const apiUrl = `https://${base}.sandbox.workers.dev`;
+      writeFileSync(join(dir, "worker-secrets.json"), JSON.stringify({ JWT_SIGNING_SECRET: signing }), { mode: 0o600 });
+      writeFileSync(
+        join(dir, "project.env"),
+        `TASK_PLATFORM_API_URL=${apiUrl}\nTASK_PLATFORM_PROJECT_ID=${base}-project\nTASK_PLATFORM_ENV=production\nTASK_PLATFORM_API_KEY=${key}\n`,
+        { mode: 0o600 }
+      );
+      const state = {
+        schema: 1, name: "production", nonce, account: "a".repeat(32), phase: "ready",
+        cap: 4, image: "cloudflare/debian-trixie", subdomain: "sandbox", tags: [], previousKeys: {},
+        supervisor: sha("sup"), verifiedRunId: "run_s0_0000000000000000000",
+        currentKey: base + "-key", fingerprint: sha(key + signing),
+        names: {
+          worker: base, db: base + "-db", queue: base + "-events", bucket: base + "-files",
+          app: base + "-vm", repo: base + "-managedinstancedo-node22_slim",
+          tenant: base + "-tenant", project: base + "-project", key: base + "-key",
+        },
+        ids: { db: "db", bucket: "2027-01-01T00:00:00Z", queue: "q", worker: "w", app: "app" },
+      };
+      writeFileSync(join(dir, "manifest.json"), JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+
+      const resolved = await resolveTaskTarget(root);
+      expect(resolved).toEqual({
+        apiUrl: `https://${base}.sandbox.workers.dev`,
+        apiKey: key,
+        local: false,
+      });
+
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const fetch = vi.fn(async () => Response.json({ secrets: [] }));
+      vi.stubGlobal("fetch", fetch);
+      await handleOperation(["secrets", "list"], root);
+      expect(fetch).toHaveBeenCalledWith(
+        `https://${base}.sandbox.workers.dev/v1/secrets`,
+        expect.objectContaining({
+          headers: expect.objectContaining({ authorization: `Bearer ${key}` }),
+        })
+      );
+      expect(log).toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

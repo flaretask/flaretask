@@ -1,109 +1,110 @@
-# Deployments and rollbacks
+# Releases, CI/CD & rollbacks
 
-Each release has a manifest. New runs can use the environment default or select a specific release. Retries stay on the release chosen when the run was created.
+> [!TIP] Deploying for the first time?
+> Follow the 3-minute [Deploy to Cloudflare](./deploy) guide first (`npm run deploy`). Read this page when you’re ready to set up **GitHub Actions CI/CD**, scale **parallel container capacity**, attach a **custom domain**, or **roll back** to an earlier version.
 
-## Provision a Cloudflare environment from source
+## 1. Inspect, scale or remove a guided deployment
 
-Skip this step if you already have a control plane. For a local trial, use [the starter](./quickstart). To provision Cloudflare resources, use the `cloud` script in the [source repository](https://github.com/flaretask/flaretask). Run `npm ci` and `npm run build` at the root, then preview a deployment with a unique name.
-
-```sh
-node scripts/cloud.mjs plan --name report-lab --cap 1
-node scripts/cloud.mjs doctor --name report-lab
-```
-
-These checks run locally. Review the prerequisites in `docs/cloud-deployment.md` in the checkout. Setup uses Docker to build the execution image unless you supply a pinned image in the plan. Inject `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` through your environment. Save a plan once and check the selected account and resource names.
+Inside the project folder where you ran `npm run deploy`:
 
 ```sh
-node scripts/cloud.mjs plan --name report-lab --cap 1 --save
-node scripts/cloud.mjs doctor --name report-lab --remote
-node scripts/cloud.mjs setup --name report-lab
+# Preview task changes locally without signing in
+npm run deploy -- --dry-run
+
+# Check live health of your Cloudflare Worker, D1, R2 and Containers
+npm run cloud -- doctor --name production --remote
+
+# Scale maximum parallel Cloudflare Containers (default is 4)
+npm run deploy -- --cap 8
+
+# Deploy a staging or preview environment sharing the same Cloudflare control plane
+npx flaretask deploy --env staging
+
+# Recover on a second laptop without touching live keys or rotating secrets
+npx flaretask link
 ```
 
-The final command previews setup. Adding `--apply --confirm report-lab` creates cloud resources that may incur charges. Protect the private deployment record and credentials in `.local-data/cloud/report-lab/`. Use the generated project credentials for task deployment. Keep the Cloudflare token out of the application.
+- **Recovering or switching laptops (`flaretask link`)**: `.flaretask/.local-data/cloud/` stores your local deployment pointer and project API key (`project.env`) and stays git-ignored. If you clone your repo on a new laptop or lose `.flaretask/`, run **`npx flaretask link`**—FlareTask discovers your existing Worker/D1/R2/Queue installation directly from Cloudflare and issues a fresh scoped API key without rotating `JWT_SIGNING_SECRET` or breaking existing running apps.
+- **Sharing one control plane across environments or projects**: Pass `--env staging` (or `--env preview-pr-42`) to deploy an isolated logical environment on top of your existing Cloudflare Worker/D1/R2/Queue stack, or pass `--shared` when deploying a second repository onto the same control plane.
+- **Cleanly tear down a deployment**: Stop callers, let active runs finish, run `npm run remove` (or `npx flaretask remove`), verify the target account, and type `delete production`. FlareTask cleans up project bundles, logs, run artifacts and cloud resources while leaving your local code untouched.
 
-| Operation | Command to preview or inspect |
-| --- | --- |
-| Verify a deployed Worker and authenticated reads | `node scripts/cloud.mjs doctor --name report-lab --remote` |
-| Review an upgrade | `node scripts/cloud.mjs upgrade --name report-lab` |
-| Review removal | `node scripts/cloud.mjs destroy --name report-lab` |
+## 2. Automated deployments from GitHub Actions (CI/CD)
 
-An upgrade requires the same confirmation as setup. A destroy operation requires `--apply --confirm delete:report-lab` and permanently removes recorded resources. Back up data before removal. The bucket must be empty apart from the tracked Supervisor object. Keep the deployment record until cleanup is verified.
+Once your Cloudflare infrastructure exists (created once via `npm run deploy`), CI pipelines **do not need your Cloudflare account token**! Your CI workflow only needs the four project variables printed by `npm run env` (plus `PROJECT_ID` and `ENV` from `.flaretask/.local-data/cloud/production/project.env`):
 
-## Confirm the destination
+1. Add `TASK_PLATFORM_API_URL`, `TASK_PLATFORM_API_KEY`, `TASK_PLATFORM_PROJECT_ID` and `TASK_PLATFORM_ENV` to your GitHub repository’s **Actions secrets**.
+2. Add `@flaretask/cli` to `devDependencies` (`npm install --save-dev @flaretask/cli`) and run `npx flaretask deploy` on push to `main`:
 
-Set `TASK_PLATFORM_API_URL`, `TASK_PLATFORM_API_KEY`, `TASK_PLATFORM_PROJECT_ID` and `TASK_PLATFORM_ENV` on the server or in CI. The API key determines the destination project and environment. Keep the manifest fields consistent with that key. Build only trusted source code.
+```yaml
+name: Deploy FlareTask
+on:
+  push:
+    branches: [main]
 
-In an existing app with the [full CLI](./cli) installed, run the following commands from the task project root. Publishing a new release can switch the environment default.
-
-```sh
-npm exec -- flaretask scan
-npm exec -- flaretask build --out ./build-preview
-npm exec -- flaretask deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx flaretask deploy
+        env:
+          TASK_PLATFORM_API_URL: ${{ secrets.TASK_PLATFORM_API_URL }}
+          TASK_PLATFORM_API_KEY: ${{ secrets.TASK_PLATFORM_API_KEY }}
+          TASK_PLATFORM_PROJECT_ID: ${{ secrets.TASK_PLATFORM_PROJECT_ID }}
+          TASK_PLATFORM_ENV: ${{ secrets.TASK_PLATFORM_ENV }}
 ```
 
-In a [generated starter](./quickstart), `npm run deploy` uses the bundled CLI. It preserves the existing default release and does not activate new schedules.
+- **Content-addressed deduplication**: `npx flaretask deploy` hashes your task code and lockfile (`taskContentHash`). If an identical `ready` release already exists (for example after a `git revert`), FlareTask skips re-uploading archives and immediately promotes that existing release back to `defaultReleaseId`!
 
-After a local build, the full CLI looks up releases by `taskContentHash`. A `ready` match returns `reusedExisting: true` and skips uploads and the default switch. Otherwise, the CLI uploads the code and dependency archives. The control plane checks SHA-256, registers a `ready` release, sets it as the default and syncs schedules.
+## 3. Roll back to an earlier release
+
+Every deployment creates an immutable `releaseId`. Already-running jobs finish on the release they started with, while new runs and Cron schedules use `defaultReleaseId`.
+
+To roll back immediately:
+1. List recent `ready` releases:
 
 ```sh
 curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
   "$TASK_PLATFORM_API_URL/v1/releases"
-curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/schedules"
 ```
 
-Compare `defaultReleaseId` with `releaseId` from the deployment. To make a reused release the default again, use the rollback endpoint below. Check schedules and next fire times, then trigger a test task without external side effects.
-
-## Select a release
-
-| `releaseMode` | Behavior |
-| --- | --- |
-| `strict-with-grace` | Default. When the selected release exists but is still building or verifying, the run enters `waiting_release` for up to 120 seconds by default. Set `releaseWaitTimeoutSec` between 5 and 600 seconds |
-| `strict` | Immediately returns `409 RELEASE_NOT_READY` when the selected release is pending |
-| `latest` | Ignores the release ID and content hash and uses the current environment default |
-
-The first two modes check `preferredReleaseId` before `taskContentHash`. An explicit ID that does not exist returns 404. A content hash with no match falls back to the environment default. Use an explicit release ID when an exact match is required.
-
-```ts
-import { TasksClient } from "@flaretask/sdk"
-
-const client = new TasksClient({
-  apiUrl: process.env.TASK_PLATFORM_API_URL!,
-  apiKey: process.env.TASK_PLATFORM_API_KEY!,
-  preferredReleaseId: process.env.TASK_PLATFORM_RELEASE_ID!,
-  defaultReleaseMode: "strict",
-})
-
-const run = await client.trigger("receipt.render", { orderId: "order-42" })
-console.log(run.runId, run.releaseId)
-```
-
-Set `TASK_PLATFORM_RELEASE_ID` before running this example. Release selection affects newly created runs. An unexpired idempotency key may return a previous run.
-
-## Managed execution
-
-For a task targeting `cloudflare`, the scheduler allocates a container slot. On cold start the container downloads `platform/supervisor/runtime-supervisor.mjs` from R2, starts the Node.js Supervisor and checks `/healthz` on port 8080. The Supervisor verifies and caches bundles, launches a separate child process per attempt, and sends heartbeats and results to the control plane.
-
-Platform operators provision [Workers](https://developers.cloudflare.com/workers/), [D1](https://developers.cloudflare.com/d1/) with its migrations, [R2](https://developers.cloudflare.com/r2/), [Queues](https://developers.cloudflare.com/queues/), [Durable Objects](https://developers.cloudflare.com/durable-objects/) and [Containers](https://developers.cloudflare.com/containers/) separately. Set `CONTROL_PLANE_CALLBACK_URL` to an address reachable from the container. `flaretask deploy` publishes tasks only. Warm containers keep running their loaded Supervisor after the R2 object changes. Include a cold start when verifying an upgrade.
-
-## Roll back the default
-
-Find a `ready` release in the same environment through `GET /v1/releases` and set `TARGET_RELEASE_ID` to its ID.
+2. Promote a known-good `TARGET_RELEASE_ID` back to default (this also restores that release’s Cron schedules):
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
   "$TASK_PLATFORM_API_URL/v1/releases/$TARGET_RELEASE_ID/rollback"
 ```
 
-A successful response includes `rolledBack` and `defaultReleaseId`. The control plane syncs the target release's schedules. Your application must handle any prior database writes or notifications that need compensation.
+*(Once all traffic and schedules have moved off a retired release, you can optionally mark it `draining` via `POST /v1/releases/$OLD_RELEASE_ID/drain` so pinned callers receive `410 RELEASE_DEPRECATED`.)*
 
-## Drain an old release
+## 4. Pin a release during blue/green rollouts
 
-Confirm that the default, scheduled tasks and clients pinned to specific releases have all switched. Set `OLD_RELEASE_ID` to the release being retired.
+By default, `@flaretask/sdk` triggers tasks against your environment’s active default release. If you deploy web servers and tasks simultaneously and want a web build to wait up to 120 seconds for its matching task release to finish deploying, configure `preferredReleaseId` and `defaultReleaseMode`:
 
-```sh
-curl -fsS -X POST -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/releases/$OLD_RELEASE_ID/drain"
-```
+| `releaseMode` | Behavior |
+| --- | --- |
+| `"strict-with-grace"` *(default)* | If `preferredReleaseId` is still `building`/`verifying`, accepts the run in `waiting_release` for up to `120s` (`5–600s`) |
+| `"strict"` | Immediately returns `409 RELEASE_NOT_READY` if the pinned release isn’t ready yet |
+| `"latest"` | Always uses the environment’s current `defaultReleaseId`, ignoring `preferredReleaseId` |
 
-The endpoint marks the release `draining` and returns its `activeRefCount`. New requests targeting it receive `410 RELEASE_DEPRECATED`. Existing runs can still need its archives. Draining does not delete R2 files, and rollback only accepts `ready` releases. Keep potential rollback targets available until your rollback window closes.
+## 5. Custom domains & production checklist
+
+- **Custom domain**: Guided deployments create a `workers.dev` URL without touching your DNS. For customer-facing production setups, Cloudflare recommends attaching a [Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to your control-plane Worker in the Cloudflare dashboard. Point your app’s `TASK_PLATFORM_API_URL` to the new HTTPS domain after testing a run—keep `workers.dev` enabled unless you also update `CONTROL_PLANE_CALLBACK_URL` for container callbacks.
+- **Failure & DLQ alert webhooks**: Register an HTTPS webhook via [`PUT /v1/webhooks`](./http-releases) (or set `ALERT_WEBHOOK_URL` / `ALERT_WEBHOOK_SECRET` on the Worker) to receive HMAC-SHA256 signed JSON notifications (`x-flaretask-signature`) whenever a run hits the Dead Letter Queue (`run.dlq`) due to OOM, timeout, or exhausted retries.
+- **Developer Preview readiness**: Use isolated environments (`--env staging` vs `production`), configure DLQ alert webhooks, and review the [project roadmap](https://github.com/flaretask/flaretask/blob/main/ROADMAP.md) before running mission-critical workloads.
+
+> [!DETAILS] Operator reference: provisioning custom environments from FlareTask source
+> Platform operators managing multi-project installations from a [FlareTask source checkout](https://github.com/flaretask/flaretask) can use `node scripts/cloud.mjs` directly with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`:
+>
+> ```sh
+> node scripts/cloud.mjs plan --name staging-pool --cap 4 --save
+> node scripts/cloud.mjs doctor --name staging-pool --remote
+> node scripts/cloud.mjs setup --name staging-pool --apply --confirm staging-pool
+> ```
+>
+> Use `upgrade --name staging-pool --cap 8` to update workers/capacity and `destroy --name staging-pool --apply --confirm delete:staging-pool` to tear down an operator installation.

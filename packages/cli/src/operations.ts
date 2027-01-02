@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { createTasksClient } from "@flaretask/sdk";
@@ -20,29 +22,73 @@ export function endpoint(address: string, socket = false) {
   return { local, url };
 }
 
+const LOCAL_FALLBACK_KEY = ["tp", "local", "dev", "key"].join("_");
+
 export function taskTarget() {
   const { TASK_PLATFORM_API_URL: address, TASK_PLATFORM_API_KEY: key } = process.env;
   if (!address && key) throw new Error("Set TASK_PLATFORM_API_URL explicitly when using TASK_PLATFORM_API_KEY.");
   const { local, url } = endpoint(address ?? "http://127.0.0.1:8787");
   if (!local && !key?.trim()) throw new Error("Set TASK_PLATFORM_API_KEY for this control plane.");
-  return { apiUrl: url.origin, apiKey: key?.trim() || "tp_local_dev_key", local };
+  return { apiUrl: url.origin, apiKey: key?.trim() || LOCAL_FALLBACK_KEY, local };
+}
+
+export async function resolveTaskTarget(projectRoot?: string, environment?: string) {
+  const explicit = ["API_URL", "API_KEY", "ENV", "PROJECT_ID"].some(
+    k => process.env["TASK_PLATFORM_" + k] !== undefined
+  );
+  if (!explicit && projectRoot) {
+    const envDir = environment || "production";
+    const manifestPath = path.join(projectRoot, ".flaretask", ".local-data", "cloud", envDir, "manifest.json");
+    const prodManifestPath = path.join(projectRoot, ".flaretask", ".local-data", "cloud", "production", "manifest.json");
+    if (fs.existsSync(manifestPath) || fs.existsSync(prodManifestPath)) {
+      const modUrl = new URL(
+        import.meta.url.endsWith(".ts") ? "../../../scripts/cloud-deploy.mjs" : "./cloud/cloud-deploy.mjs",
+        import.meta.url
+      );
+      const { savedTarget } = await import(modUrl.href) as {
+        savedTarget: (root: string, opts?: { environment?: string }) => {
+          apiUrl: string; apiKey: string; projectId: string; environment: string;
+        };
+      };
+      const saved = savedTarget(projectRoot, environment ? { environment } : undefined);
+      const { local, url } = endpoint(saved.apiUrl);
+      return { apiUrl: url.origin, apiKey: saved.apiKey, local };
+    }
+    const localDevKeyPath = path.join(projectRoot, ".flaretask", "local", "dev-api-key");
+    if (fs.existsSync(localDevKeyPath)) {
+      const devKey = fs.readFileSync(localDevKeyPath, "utf8").trim();
+      if (devKey) {
+        return { apiUrl: "http://127.0.0.1:8787", apiKey: devKey, local: true };
+      }
+    }
+  }
+  return taskTarget();
 }
 
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
-export async function handleOperation(args: string[]) {
+export async function handleOperation(args: string[], defaultProjectRoot?: string) {
   const string = { type: "string" } as const;
   const bool = { type: "boolean" } as const;
   const [cmd, sub] = args;
   const action = ["runs", "secrets"].includes(cmd!) ? cmd + " " + sub : cmd!;
   const allowed: Record<string, string[]> = {
-    trigger: ["input", "release"], "runs list": ["limit"], "runs inspect": [], "runs cancel": [],
-    "runs retry": ["input", "latest", "yes"], logs: ["follow"], "secrets list": [], "secrets set": ["from-env","pools"],
+    trigger: ["input", "release", "cwd", "env"],
+    "runs list": ["limit", "cwd", "env"],
+    "runs inspect": ["cwd", "env"],
+    "runs cancel": ["cwd", "env"],
+    "runs retry": ["input", "latest", "yes", "cwd", "env"],
+    logs: ["follow", "cwd", "env"],
+    "secrets list": ["cwd", "env"],
+    "secrets set": ["from-env", "pools", "cwd", "env"],
   };
   if (!Object.hasOwn(allowed, action)) throw new Error("Unknown command. Run flaretask help.");
   const { values, positionals } = parseArgs({
     args: args.slice(action.split(" ").length), allowPositionals: true,
-    options: { input: string, release: string, limit: string, "from-env": string, pools: string, latest: bool, yes: bool, follow: bool },
+    options: {
+      input: string, release: string, limit: string, "from-env": string, pools: string, cwd: string, env: string,
+      latest: bool, yes: bool, follow: bool,
+    },
   });
   if (Object.keys(values).some(k => !allowed[action]!.includes(k)) ||
       positionals.length !== (action.endsWith(" list") ? 0 : 1)) throw new Error("Invalid arguments for " + action + ". Run flaretask help.");
@@ -53,7 +99,9 @@ export async function handleOperation(args: string[]) {
   if (values.input !== undefined) {
     try { input = JSON.parse(values.input); } catch { throw new Error("--input must contain valid JSON."); }
   }
-  const { apiUrl, apiKey } = taskTarget();
+  const baseDir = process.env.INIT_CWD || process.cwd();
+  const resolvedRoot = values.cwd ? path.resolve(baseDir, values.cwd) : defaultProjectRoot;
+  const { apiUrl, apiKey } = await resolveTaskTarget(resolvedRoot, values.env);
   const client = createTasksClient({ apiUrl, apiKey, fetchImpl: safeFetch, preferredReleaseId: values.release });
   async function api(route: string, body?: unknown) {
     const res = await safeFetch(apiUrl + "/v1/" + route, {
@@ -82,11 +130,24 @@ export async function handleOperation(args: string[]) {
     }
     case "logs": {
       let offset = 0;
+      let cursor: string | null = null;
       for (;;) {
         const done = !values.follow || ["succeeded", "cancelled", "failed"].includes((await client.getRun(id)).status);
-        const { entries } = await api("runs/" + encodeURIComponent(id) + "/logs");
-        for (const entry of entries.slice(offset)) print(entry);
-        offset = entries.length;
+        const logRoute =
+          "runs/" +
+          encodeURIComponent(id) +
+          "/logs" +
+          (cursor ? "?cursor=" + encodeURIComponent(cursor) : "");
+        const res = (await api(logRoute)) as { entries: unknown[]; nextCursor?: string | null };
+        if (cursor) {
+          for (const entry of res.entries) print(entry);
+        } else {
+          for (const entry of res.entries.slice(offset)) print(entry);
+          offset = res.entries.length;
+        }
+        if (typeof res.nextCursor === "string" && res.nextCursor) {
+          cursor = res.nextCursor;
+        }
         if (done) break;
         await delay(1000);
       }

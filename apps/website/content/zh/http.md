@@ -1,69 +1,68 @@
-# HTTP API 概览
+# HTTP API 鉴权与只读令牌
 
-FlareTask 提供基于 JSON 的 HTTP API。服务端可以直接用项目密钥提交任务，再把单次运行的短期只读令牌交给需要查看进度的用户。
+FlareTask 在 `/v1` 路径下提供标准的 JSON HTTP 接口。
 
-## 连接控制面
+> [!TIP] 如果你的后端是 TypeScript 或 Node.js
+> 日常开发无需手拼 HTTP 请求——直接使用 [`@flaretask/sdk`](./trigger) 即可获得完整的类型提示与自动重试解包。只有当你的业务后端使用 **Python、Go、PHP、Java、Ruby** 或 Shell 脚本调用任务时，才需要查阅本章。
 
-将 `TASK_PLATFORM_API_URL` 设为部署的根地址，末尾不加 `/v1`。从安全配置注入 `TASK_PLATFORM_API_KEY`。以下示例使用 Bash、curl 和 jq，示例域名、任务名和 ID 请替换成自己的值。
+## 1. 服务根地址与健康检查
+
+将 `TASK_PLATFORM_API_URL` 设为部署的根地址（末尾不带 `/v1`），并在服务端安全保管 `TASK_PLATFORM_API_KEY`（在任务目录运行 `npm run env` 即可查看这两项）：
 
 ```bash
 export TASK_PLATFORM_API_URL="https://api.example.com"
+
 curl -fsS "$TASK_PLATFORM_API_URL/healthz"
 curl -fsS "$TASK_PLATFORM_API_URL/v1/releases" \
   -H "Authorization: Bearer $TASK_PLATFORM_API_KEY"
 ```
 
-健康检查成功说明网关能响应。再检查 `defaultReleaseId` 是否指向包含目标任务的就绪版本。首次发布可参考[部署指南](./deployment)。
+- `GET /healthz` 无需鉴权，返回 `{"ok":true,"version":"0.3.0","env":"production"}`。
+- `GET /v1/releases` 用于确认密钥有效，并查看当前环境正在生效的默认版本 `defaultReleaseId`。
 
-## 凭据与权限
+## 2. 凭据类型与权限范围
 
-| 凭据 | 传递方式 | 权限范围 |
+| 凭据类型 | 传递方式 | 权限边界 |
 | --- | --- | --- |
-| 项目 API Key | `Authorization: Bearer …` | 由密钥确定租户、项目和环境。按授权范围访问资源，需保存在服务端 |
-| 运行只读令牌 | 同一请求头 | 仅允许读取指定运行的详情、等待结果、日志及产物列表 |
-| 尝试令牌 | 同一请求头 | 由调度器随任务下发，用于本次执行的回调、日志、产物及子任务 |
-| Runner 凭据 | WSS 升级请求的 `token` 参数 | 自托管使用登记的 Runner 令牌，开发机使用授权的非生产项目密钥 |
-| 对象下载链接 | 使用完整签名 URL | 持有者可在过期前读取单个对象，无需额外请求头 |
+| **项目 API 密钥** | `Authorization: Bearer <key>` | 绑定到特定项目与环境，拥有提交和管理权限，**必须只保存在服务端** |
+| **单次运行只读令牌** | `Authorization: Bearer <token>` | 触发任务时按需签发的短期 `publicAccessToken`，**仅能读取这一条 `runId`** 的状态、日志和文件，无法触发或查看其他任务 |
+| **执行尝试令牌** | `Authorization: Bearer <token>` | 平台派发任务时临时签发给执行器，用于上报心跳、实时日志和子任务 |
+| **Runner 连接令牌** | `wss://` 握手子协议 `Sec-WebSocket-Protocol: flaretask.v2, flaretask-auth.<base64url>`（或 `Authorization: Bearer`） | 供[自有服务器或开发调试机](./runners)安全建立长连接，避免密钥泄露在 URL 访问日志中 |
+| **文件签名下载链接** | URL 自带 `?key=…&exp=…&sig=…` | 产物和大体积结果接口返回的临时下载链接，有效期内直接 GET 即可下载 |
 
-项目密钥支持 `runs:read`、`runs:write`、`releases:read`、`releases:write`、`secrets:read` 和 `secrets:write`，读写权限分别授予。发送[工作流事件](./http-runs)需要 `runs:write`。查看计划需要 `releases:read`，死信队列沿用运行权限。连接与撤销 Runner 分别使用 `runners:connect` 和 `runners:revoke`。拥有 `*` 的密钥具有全部权限。浏览器跨域调用前需配置代理或跨域策略。
+### 项目密钥权限细项（Scopes）
 
-## 给用户查看单次运行
+一键引导部署生成的项目密钥默认包含 `releases:read`、`releases:write`、`runs:read`、`runs:write`、`runs:input:read`、`secrets:read`、`secrets:write` 和 `runners:revoke`（`*` 代表拥有全部权限）。其中查看未脱敏原始输入（`GET /v1/runs/{runId}/input`）专门要求具备 `runs:input:read` 或 `*` 权限。
 
-服务端触发已发布的任务，设置 `issuePublicReadToken` 即可取得 `publicAccessToken`。传入 `{}` 默认有效 900 秒，`ttlSec` 接受 30 至 86,400 的整数。
+## 3. 为前端签发「单条运行专属」短期只读令牌
+
+如果你想让某个已登录的前端用户直接轮询**他自己刚发起的那一条任务进度**，同时绝不暴露服务端项目密钥，可以在触发任务时加上 `issuePublicReadToken`：
 
 ```bash
 response=$(curl -fsS "$TASK_PLATFORM_API_URL/v1/runs" \
   -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"taskId":"report.build","input":{"period":"2026-10"},"idempotencyKey":"report:2026-10","issuePublicReadToken":{"ttlSec":600}}')
+  -d '{
+    "taskId": "report.summary",
+    "input": { "rows": [10, 20] },
+    "issuePublicReadToken": { "ttlSec": 600 }
+  }')
+
 run_id=$(jq -er '.runId' <<<"$response")
 read_token=$(jq -er '.publicAccessToken' <<<"$response")
+
 curl -fsS "$TASK_PLATFORM_API_URL/v1/runs/$run_id" \
   -H "Authorization: Bearer $read_token"
 ```
 
-只向获授权的用户返回 `runId` 和 `publicAccessToken`。日志、输出与产物也在可读范围内，写入前清除敏感信息。只读令牌不能列出运行、触发、取消、重放、管理版本或访问其他运行。当前没有独立的令牌续期接口。
+- `ttlSec` 默认 `900` 秒（15 分钟），可设 `30–86,400` 秒。
+- 持有 `publicAccessToken` 的用户也能读取该次运行的日志和上传文件，因此请勿在任务日志里打印服务端私密密钥。
 
-## 请求与响应约定
+## 4. 请求约定与常见 HTTP 状态码
 
-- HTTP 示例使用 HTTPS 和 `application/json`。发布包与产物直接发送二进制正文。逐段编码 URL 路径参数，查询参数用 `--data-urlencode` 传递。
-- 接口通常返回 `200`。文件上传返回 `201`，接受异步运行或日志返回 `202`。任务执行结果以运行状态为准。
-- 带 `Ms` 或 `_ms` 的时间戳使用 Unix 毫秒，`Sec` 表示秒，ISO 时间推荐使用 UTC 的 `Z` 后缀。列表行可能采用下划线字段，详情使用驼峰字段。
-- `runId` 包含分片信息。请原样保存并回传服务端给出的 ID。重试触发请求时复用原来的 `idempotencyKey` 和相同输入。
-
-## 公开端点与下载
-
-| 请求 | 成功返回 |
-| --- | --- |
-| `GET /healthz` | `{"ok":true,"version":"0.2.0","env":"development"}`。`env` 表示控制面部署环境 |
-| `GET /`、`GET /console` | 控制台 HTML。读取项目数据仍要提供凭据 |
-| `GET /v1/r2/signed?key=…&exp=…&sig=…` | 原始对象内容及其 Content-Type。`exp` 为 Unix 秒，签名无效或过期返回 `403`，对象不存在返回 `404` |
-
-从产物列表取得完整 `downloadUrl`，不要自行拼接或改写查询参数。下载链接有独立的到期时间，避免记录或转发包含签名的 URL。
-
-## 处理失败
-
-先判断 HTTP 状态，再解析可用的 JSON 错误字段。常见字段有 `error`、`message`、`details`，执行回调也会用 `accepted` 和 `reason`。网关或运行时错误可能返回非 JSON 正文。
+- **数据格式**：常规接口使用 `application/json`；上传代码包或产物文件时直接发送二进制字节流。
+- **时间单位**：以 `Ms` 或 `_ms` 结尾的字段为 Unix 毫秒时间戳；以 `Sec` 结尾的字段为整数秒。
+- **成功状态码**：常规查询返回 `200`；文件上传返回 `201`；异步任务提交与日志上报接收成功返回 `202`。
 
 ```json
 {
@@ -73,13 +72,14 @@ curl -fsS "$TASK_PLATFORM_API_URL/v1/runs/$run_id" \
 }
 ```
 
-| 状态 | 建议操作 |
+| HTTP 状态码 | 原因与处理建议 |
 | --- | --- |
-| `400` | 检查输入校验详情、延迟格式或上传文件摘要 |
-| `401`、`403` | 检查凭据、令牌期限、运行 ID 和资源池权限 |
-| `404` | 确认当前项目环境、版本、任务、运行或对象是否存在 |
-| `409` | 检查幂等键冲突、版本是否就绪或租约是否仍有效 |
-| `410`、`422` | 改用可接收新任务的就绪版本 |
-| 网络错误、`5xx` | 先确认写入结果。对可安全重试的请求采用有上限的退避 |
+| `400` | 请求字段格式不合法、`delay` 写法错误或上传文件 SHA-256 校验不一致 |
+| `401` / `403` | 缺少请求头、令牌已过期，或当前密钥不包含所需权限范围 |
+| `404` | 当前项目环境下找不到对应的运行记录、任务 ID 或发布版本 |
+| `409` | `IDEMPOTENCY_CONFLICT`（幂等键复用但参数不同）或目标版本尚未就绪 |
+| `410` / `422` | 显式指定的旧版本已停用（`RELEASE_DEPRECATED`）或构建失败 |
+| `413` | `PAYLOAD_TOO_LARGE`（单次 PUT 代码包与产物上限 `64 MiB`，分片上传最高支持 `512 MiB`；单批日志上限 `2 MiB`） |
+| `5xx` 或网络中断 | 采用退避重试；重试 `POST /v1/runs` 时请务必沿用同一个 `idempotencyKey` 以防重复创建任务 |
 
-继续阅读[运行与产物](./http-runs)、[版本与管理](./http-releases)及 [Runner 协议](./protocol)。
+接下来可继续查阅[运行、日志与文件接口](./http-runs)、[版本、定时与密钥接口](./http-releases)或[执行器通信协议](./protocol)。

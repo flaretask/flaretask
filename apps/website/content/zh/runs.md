@@ -1,124 +1,120 @@
-# 管理运行记录
+# 查询状态与结果
 
-一次触发创建一条运行记录，同一次运行可能有多次执行尝试。用 `runs.retrieve` 查当前状态，用 `runs.wait` 等最终结果，用 `runs.list` 查询一组记录。
+调用 `tasks.trigger(...)` 拿到 `runId` 之后，SDK 提供了两种最常用的结果获取方式：
+- **`runs.retrieveOutput(runId)`**（或 **`runs.retrieve(runId)`**） —— 立即返回当前最新状态（非阻塞）；`retrieveOutput` 还会自动下载并校验超过 `128 KiB` 的 R2 大体积结果。最适合 **Next.js 页面或网站接口**每隔 1～2 秒轮询进度。
+- **`runs.wait(runId)`**（或 **`tasks.triggerAndWait(...)`**）—— 通过调度器事件驱动长轮询等到任务跑完，并直接解包返回结果。最适合 **脚本、命令行工具或短耗时后台衔接**。
 
-## 查询单次运行
+## 1. 查询单条任务的实时进度（`runs.retrieveOutput` 与 `runs.retrieve`）
 
-以下示例使用[服务端默认客户端](./trigger)。保留 `trigger` 返回的完整 `runId`，原样传给 API。
+在 Server Action 或后端路由中调用 `runs.retrieveOutput(runId)`，不管是普通 JSON 还是超过 `128 KiB` 自动存进 R2 的大体积结果，都能一步取回：
 
 ```ts
 import { runs } from "@flaretask/sdk"
 
-export async function inspect(runId: string) {
-  const run = await runs.retrieve(runId)
-  if (run.output?.kind === "inline") return run.output.json
-  if (run.output?.kind === "r2") return { sizeBytes: run.output.sizeBytes }
-  return { status: run.status, attempts: run.attemptCount, code: run.error?.code }
+export async function checkRun(runId: string) {
+  const { run, status, output, error } = await runs.retrieveOutput(runId)
+
+  return {
+    status,
+    attempts: run.attemptCount,
+    output,
+    error: error?.message ?? null,
+  }
 }
 ```
 
-详情包含 `taskId`、`releaseId`、`projectId`、`environment`、`pool`、`queueName`、`concurrencyKey`、`parentRunId`、`tags`、`attemptCount` 和 `maxAttempts`。`createdAtMs`、`updatedAtMs`、`scheduledForMs` 使用毫秒时间戳。`output` 是内联 JSON 或对象存储引用，尚无输出时为 `null`。
+*（如果只想先查状态元数据、暂不下载 R2 大结果，可先调用 `const run = await runs.retrieve(runId)`，需要时再把 `run` 传给 `runs.retrieveOutput(run)`。）*
 
-| 状态 | 含义 |
-| --- | --- |
-| `waiting_release` | 已接受，等待指定版本就绪 |
-| `scheduled` | 尚未到指定时间 |
-| `queued` | 等待空闲资源或并发名额 |
-| `leased` | 已分配给执行器，等待确认 |
-| `running` | 执行器已确认 |
-| `waiting` | 工作流已暂停，当前没有执行租约 |
-| `retry_wait` | 等待下一次尝试 |
-| `cancelling` | 正在取消，尚未确认终止 |
-| `succeeded`、`failed`、`cancelled` | 三种终态，分别表示成功、失败和已取消 |
+### 运行状态对照表
 
-## 查看暂停的工作流
+绝大多数任务都会顺畅地走完 `queued` → `leased` → `running` → `succeeded`：
 
-用 `runs.list({ status: "waiting" })` 找到暂停的运行，再用 `runs.retrieve(runId)` 获取最新详情。[工作流](./workflows)会包含 `workflow: true`。等待期间，`waitDeadlineMs` 表示 Unix 毫秒截止时间，无截止时间时为 `null`。
+| 状态值 | 是否已结束 | 大白话含义 |
+| --- | --- | --- |
+| `scheduled` | 否 | 已设定延迟（`delay` / `runAt`），还没到计划启动时间 |
+| `queued` | 否 | 排队中，等待空闲容器或并发名额 |
+| `leased` | 否 | 已分配给容器实例，正在启动进程 |
+| `running` | 否 | 正在容器内执行你的 `run()` 代码 |
+| `retry_wait` | 否 | 上一次尝试报错，正在等待几秒钟后自动重试 |
+| `waiting` | 否 | [工作流](./workflows)正在休眠等待定时器、外部事件或人工审批（期间不占容器名额） |
+| `cancelling` | 否 | 已发出取消指令，正在停止进程 |
+| `waiting_release` | 否 | 正在等待刚发布的新版本准备就绪 |
+| **`succeeded`** | **是（成功）** | 执行成功！可以读取 `run.output` 结果了 |
+| **`failed`** | **是（失败）** | 重试次数用尽（或主动抛了 `AbortTaskRunError` / 参数校验未通过），原因见 `run.error` |
+| **`cancelled`** | **是（已取消）** | 已被手动取消 |
 
-| `waitingFor.kind` | 其他字段 |
-| --- | --- |
-| `sleep` | `key` 和最早可唤醒的时刻 `untilMs` |
-| `event` | `key`、`name`、可选的 `timeoutMs`。需要人工审批时还会带有 `approval: true` |
-| `child` | `key` 和子任务的 `runId`。可用该 ID 查看子任务详情 |
+*（运行详情在调度器热存储保留 7 天，7 天后仍自动归档至 D1 索引保留长达 30 天——完整保留内联或 R2 签名 `output`、`concurrencyKey` 与 `parentRunId` 供随时查询。）*
 
-在具有 `runs:write` 权限的服务端调用 `runs.sendEvent(runId, name, data, { idempotencyKey, waitKey })`，独立客户端的 `client.sendEvent` 接收相同参数。将原始 `waitingFor.key` 作为 `waitKey` 传入，可精确指定当前等待。省略此字段则允许[提前投递](./http-runs)。唤醒保留原运行 ID 和 `attemptCount`。显式调用 `runs.replay` 会创建一条历史独立的新运行。
+## 2. 直接等到任务跑完拿结果（`runs.wait` 与 `triggerAndWait`）
 
-## 等待结果
-
-`runs.wait` 会对同一个 ID 发起长轮询。成功时 SDK 解包内联输出，或通过签名链接读取对象存储中的 JSON。泛型只影响 TypeScript 类型。
+如果你在写脚本、测试或确定很快能跑完的后台逻辑，直接用 `runs.wait` 最省心——不管是普通 JSON 还是超过 `128 KiB` 的大体积 R2 结果，SDK 都会自动帮你下载解包成 `result.output`：
 
 ```ts
 import { runs, type TaskOutput } from "@flaretask/sdk"
 import type { summary } from "./workers/report"
 
-export async function readReport(runId: string) {
+export async function waitForMean(runId: string) {
   const result = await runs.wait<TaskOutput<typeof summary>>(runId, {
-    pollTimeoutSec: 10,
     maxWaitMs: 60_000,
-    signal: AbortSignal.timeout(65_000),
   })
-  if (result.ok) return result.output.mean
-  throw new Error(result.error.code + " " + result.error.message)
-}
-```
 
-- `pollTimeoutSec` 控制单次轮询，默认 20 秒。SDK 将其限制在 1 到 30 秒，当前服务端单次最多等待 25 秒。
-- `maxWaitMs` 控制累计等待时间，默认没有上限。超时会中止轮询、响应读取和结果下载。使用 `triggerAndWait` 时，取得运行 ID 后开始计时。
-- `signal` 可以中断轮询。停止等待后，远端运行仍会继续。
-
-任务失败或取消时得到 `{ ok: false, id, runId, error }`。错误含 `code`、`message`、`retryable`，还可能提供 `stack` 和 `exitCode`。网络异常、等待超时、读取输出失败会抛出异常。请求方仍可凭原 ID 再次查询。
-
-## 筛选与分页
-
-`runs.list` 读取异步更新的索引，可能看不到最新的中间状态。只筛选 `scheduled` 时按计划时间升序，其他查询按创建时间降序。需要确认单条运行的状态时使用 `retrieve`。
-
-```ts
-import { runs } from "@flaretask/sdk"
-
-const filter = { taskId: "report.summary", tag: "report" }
-const page = await runs.list({ ...filter, pageSize: 20 })
-if (page.nextCursor) {
-  const next = await runs.list({ ...filter, pageSize: 20, cursor: page.nextCursor })
-  console.log(next.data.map(run => run.id))
-}
-
-for await (const run of runs.list({
-  ...filter,
-  status: ["DELAYED", "QUEUED"],
-  pageSize: 25,
-  limit: 100,
-})) {
-  console.log(run.taskIdentifier, run.delayedUntil?.toISOString(), run.tags)
-}
-```
-
-`status` 可传单值或数组。可用别名包括 `DELAYED`、`QUEUED`、`EXECUTING`、`COMPLETED`、`FAILED`、`CANCELED` 和 `CANCELLED`。返回的状态仍是小写值。`tag` 精确匹配一个标签。
-
-直接 `await` 返回 `{ data, nextCursor }`。`pageSize` 优先于 `limit`，每页默认 50 条，最多 200 条。继续翻页时创建新查询并传入 `cursor`，同一查询对象的 `nextPage()` 会复用首次请求。`for await` 自动翻页，`limit` 限制总条数。列表随运行状态变化，跨页处理时可按 `id` 去重。
-
-列表中的 `createdAt` 和 `updatedAt` 是 `Date`，`delayedUntil` 是 `Date` 或 `null`。列表提供 `errorCode`，完整错误与输出请查详情。
-
-## 取消和重放
-
-```ts
-import { runs } from "@flaretask/sdk"
-
-export async function stop(runId: string) {
-  const current = await runs.cancel(runId)
-  if (current.status === "cancelling") {
-    await runs.wait(runId, { maxWaitMs: 30_000 })
+  if (result.ok) {
+    return result.output.mean
   }
-  return (await runs.retrieve(runId)).status
-}
-
-export async function replay(runId: string) {
-  const next = await runs.replay(runId)
-  return next.runId
+  throw new Error(`${result.error.code}: ${result.error.message}`)
 }
 ```
 
-取消已结束的运行会返回原终态。取消无法撤回已经发出的邮件或写入的数据。
+- 也可以把「触发 + 等待结果」合为一步：`await tasks.triggerAndWait<typeof summary>("report.summary", { rows: [2, 3] }, { maxWaitMs: 60_000 })`。
+- 如果本地等待超过了 `maxWaitMs`（或传入的 `signal` 中止了等待），只会停止你本地的轮询，云端任务仍然会继续跑完，稍后仍可凭原 `runId` 查询。
+- 在 [`workflow()` 工作流](./workflows)内部等待子任务时，请改用 `await ctx.run(子任务, 参数)`，这样等待期间能自动释放父任务的容器槽位！
 
-**重放会创建新的运行。** 默认沿用原始输入、任务、版本、执行池、队列、并发键和标签。用 `runs.replay(runId, { releaseMode: "latest" })` 选择当前默认版本。传入 `input` 可以替换整份输入，例如 `runs.replay(runId, { input: { rows: [4, 8] } })`。重放前先检查已发生的外部操作。
+## 3. 按条件筛选与翻页查询列表（`runs.list`）
 
-独立客户端的对应方法是 `client.getRun` 或 `client.retrieveRun`、`client.waitForRun`、`client.listRuns`、`client.cancelRun` 和 `client.replayRun`。`retrieve(runId, { publicAccessToken })` 可以使用单条运行的只读令牌，取消和重放需要项目凭据。
+想查某个客户的所有后台任务，或者筛出最近失败的任务列表？支持单页获取，也支持 `for await` 自动翻页：
+
+```ts
+import { runs } from "@flaretask/sdk"
+
+// 查询某个任务最近失败的 20 条记录
+const page = await runs.list({
+  taskId: "email.welcome",
+  status: ["failed"],
+  pageSize: 20,
+})
+console.log(page.data.map(r => ({ id: r.id, errorCode: r.errorCode })))
+
+// 或者按业务标签自动遍历最近 100 条记录
+for await (const item of runs.list({ tag: "customer:acme", limit: 100 })) {
+  console.log(item.id, item.status, item.createdAt.toISOString())
+}
+```
+
+*（注：`runs.list` 读取的是后台异步检索索引，刚变更为完成状态的任务可能有 1 秒左右的列表同步延迟；核对单条任务的实时状态请用 `runs.retrieve(runId)`。）*
+
+## 4. 取消任务或重跑（Cancel & Replay）
+
+```ts
+import { runs } from "@flaretask/sdk"
+
+// 停止一条排队中或正在执行的任务
+await runs.cancel(runId)
+
+// 修好 Bug 重新部署后，用原来的输入参数在最新代码版本上重跑一次
+const replayed = await runs.replay(runId, { releaseMode: "latest" })
+console.log("新生成的运行编号:", replayed.runId)
+```
+
+- **取消（`cancel`）** 会触发任务内的 `ctx.signal` 中止信号并阻止后续重试。
+- **重跑（`replay`）** 会创建一条**全新的 `runId`**。传 `{ releaseMode: "latest" }` 可使用你刚部署的最新代码版本；传 `{ input: { rows: [4, 8] } }` 还可以在重跑时直接替换输入参数。
+
+> [!DETAILS] 进阶用法：向暂停中的工作流发送唤醒事件（`runs.sendEvent`）
+> 当一个[工作流](./workflows)运行到 `ctx.waitForEvent("paid")` 暂停等待第三方回调时，你可以在 Stripe / 微信支付的 Webhook 接口里一行代码唤醒它：
+>
+> ```ts
+> await runs.sendEvent(runId, "paid", { invoiceId: "inv_123" }, {
+>   idempotencyKey: webhookEventId,
+> })
+> ```
+>
+> 如果唤醒的是人工审批 `ctx.waitForApproval`，传入布尔值 `true`（批准）或 `false`（拒绝）及对应的 `waitKey` 即可——完整示例见[工作流与人工审批](./workflows)。

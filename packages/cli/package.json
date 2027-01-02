@@ -1,6 +1,6 @@
 {
   "name": "@flaretask/cli",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -18,18 +18,20 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node ../../scripts/build-cloud.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "cli": "tsx src/index.ts",
     "prepack": "node ../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@flaretask/protocol": "0.2.1",
-    "@flaretask/sdk": "0.2.1",
+    "@flaretask/agent": "0.3.0",
+    "@flaretask/local": "0.3.0",
+    "@flaretask/protocol": "0.3.0",
+    "@flaretask/sdk": "0.3.0",
+    "create-flaretask": "0.3.0",
     "esbuild": "^0.28.2",
     "tsx": "^4.19.2",
-    "@flaretask/agent": "0.2.1",
-    "create-flaretask": "0.2.1"
+    "wrangler": "4.177.0"
   },
   "license": "MIT",
   "engines": {

@@ -36,12 +36,60 @@ export class ManagedCapacityDO {
     sql.exec("CREATE TABLE IF NOT EXISTS pending_starts (id TEXT PRIMARY KEY, name TEXT NOT NULL, expires INTEGER NOT NULL)");
     sql.exec("CREATE INDEX IF NOT EXISTS starts_by_name ON pending_starts(name)");
     sql.exec("CREATE INDEX IF NOT EXISTS starts_by_expiry ON pending_starts(expires)");
+    sql.exec("CREATE TABLE IF NOT EXISTS waiters (scheduler_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, enqueued_at INTEGER NOT NULL)");
+    sql.exec("CREATE TABLE IF NOT EXISTS waiter_fair_cursor (project_id TEXT PRIMARY KEY, last_notified_at INTEGER NOT NULL)");
+  }
+
+  private notifyNextWaiter(): void {
+    const sql = this.ctx.storage.sql;
+    const next = sql.exec<{ scheduler_key: string; project_id: string }>(
+      `SELECT w.scheduler_key, w.project_id
+       FROM waiters w
+       LEFT JOIN waiter_fair_cursor c ON c.project_id = w.project_id
+       ORDER BY COALESCE(c.last_notified_at, 0) ASC, w.enqueued_at ASC
+       LIMIT 1`
+    ).toArray()[0];
+    if (!next) return;
+    const now = Date.now();
+    sql.exec("DELETE FROM waiters WHERE scheduler_key = ?", next.scheduler_key);
+    sql.exec(
+      "INSERT OR REPLACE INTO waiter_fair_cursor (project_id, last_notified_at) VALUES (?, ?)",
+      next.project_id,
+      now
+    );
+    if (!this.env.SCHEDULER_DO) return;
+    const stub = this.env.SCHEDULER_DO.get(this.env.SCHEDULER_DO.idFromName(next.scheduler_key));
+    const wakeup = stub
+      .fetch("https://scheduler.internal/capacity-available", { method: "POST" })
+      .catch(() => {});
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(wakeup);
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     const sql = this.ctx.storage.sql;
     if (request.method !== "POST") return new Response(null, { status: 400 });
+    if (path === "/wait") {
+      const waiter = await request.json<{ schedulerKey?: string; projectId?: string }>().catch(() => null);
+      if (typeof waiter?.schedulerKey !== "string" || !waiter.schedulerKey.trim() ||
+          typeof waiter?.projectId !== "string" || !waiter.projectId.trim()) {
+        return new Response(null, { status: 400 });
+      }
+      sql.exec(
+        "INSERT OR IGNORE INTO waiters (scheduler_key, project_id, enqueued_at) VALUES (?, ?, ?)",
+        waiter.schedulerKey,
+        waiter.projectId,
+        Date.now()
+      );
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/notify-idle") {
+      this.notifyNextWaiter();
+      return new Response(null, { status: 204 });
+    }
     if (path === "/settle") {
       const receipt = await request.json<{ name: string; reservationId: string }>().catch(() => null);
       if (typeof receipt?.name !== "string" || !receipt.name.startsWith(PREFIX) ||
@@ -57,7 +105,19 @@ export class ManagedCapacityDO {
     }
     const name = await request.text();
     if (path !== "/reserve" || !name.startsWith(PREFIX)) return new Response(null, { status: 400 });
-    const busy = () => new Response(null, { status: 429 });
+    const waiterKey = url.searchParams.get("schedulerKey")?.trim();
+    const waiterProject = url.searchParams.get("projectId")?.trim();
+    const busy = () => {
+      if (waiterKey && waiterProject) {
+        sql.exec(
+          "INSERT OR IGNORE INTO waiters (scheduler_key, project_id, enqueued_at) VALUES (?, ?, ?)",
+          waiterKey,
+          waiterProject,
+          Date.now()
+        );
+      }
+      return new Response(null, { status: 429 });
+    };
     const full = () => sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM reservations").one().n >= limit;
     sql.exec("DELETE FROM pending_starts WHERE expires < ?", Date.now());
     const existing = sql.exec("SELECT 1 FROM reservations WHERE name = ?", name).toArray().length;

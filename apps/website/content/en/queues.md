@@ -1,76 +1,106 @@
-# Concurrency, delays, and idempotency
+# Concurrency, delays & idempotency
 
-A queue limits access to a shared resource. Add a concurrency key to isolate customers and an idempotency key to recognize repeated submissions of the same event.
+FlareTask gives you three simple tools to keep background work orderly under load:
+1. **Shared queues (`queue`)** — Protect a rate-limited external API or database by capping how many runs execute at the same time.
+2. **Per-customer limits (`concurrency`)** — Keep one heavy user who submits 200 jobs from starving every other user.
+3. **One-time delays (`delay` / `runAt`) & deduplication (`idempotencyKey`)** — Schedule a follow-up for tomorrow and prevent double-charges when someone clicks twice.
 
-## Limit a shared queue and each customer
+## 1. Limit parallel runs (shared queue + per-customer key)
 
-This task allows four concurrent indexing jobs, with just one active job per workspace. Put the definition in `workers/indexing.ts`.
+Suppose your AI indexing task calls an API that allows 4 concurrent requests overall, and you also want each workspace’s batches processed one at a time in order:
 
 ```ts
 import { queue, task } from "@flaretask/sdk"
 
-type Batch = { workspaceId: string, documentIds: string[] }
+type IndexInput = { workspaceId: string; documentIds: string[] }
 
-export const indexing = queue({ name: "indexing", concurrencyLimit: 4 })
+// Reuse this queue object across multiple tasks if they share the same external API
+export const aiQueue = queue({ name: "ai-indexing", concurrencyLimit: 4 })
 
 export const indexBatch = task({
   id: "index.batch",
-  queue: indexing,
-  concurrency: { key: (input: Batch) => input.workspaceId, limit: 1 },
-  async run(input: Batch) {
-    return { uniqueIds: [...new Set(input.documentIds)] }
+  queue: aiQueue,
+  concurrency: {
+    key: (input: IndexInput) => `workspace:${input.workspaceId}`,
+    limit: 1,
+  },
+  async run(input: IndexInput) {
+    return { indexedCount: new Set(input.documentIds).size }
   },
 })
 ```
 
-Pass `concurrencyKey` explicitly when submitting the task. The current builder records `concurrency.limit` in the manifest. The control plane does not execute the definition's `key` function.
+### How to pass the customer concurrency key when triggering
 
-```ts
-import { tasks, type TaskPayload } from "@flaretask/sdk"
-import type { indexBatch } from "./workers/indexing"
-
-export async function enqueueBatch(batchId: string, input: TaskPayload<typeof indexBatch>) {
-  return tasks.trigger<typeof indexBatch>("index.batch", input, {
-    concurrencyKey: "index:" + input.workspaceId,
-    idempotencyKey: "index.batch:" + input.workspaceId + ":" + batchId,
-    idempotencyKeyTTL: "24h",
-  })
-}
-```
-
-Queue names support letters, digits, dots, underscores, colons, and hyphens. Multiple tasks can reuse a `queue` definition. Queue and per-key limits range from 1 to 10000.
-
-The scheduler checks both limits. Leased, running, and cancelling runs occupy slots. Runs in `retry_wait` and [workflows](./workflows) in `waiting` release both queue and per-key capacity. They compete for slots again when queued. Other runs with the same key can execute during a wait. Counts apply within a project, environment, and scheduler shard. Different tasks using the same name or key share the count. Multiple shards enforce independent limits. A concurrency limit alone cannot enforce a requests-per-second quota.
-
-Use `queue: "indexing"` or `queue: indexing` when triggering to override the default queue. The control plane looks up the limit for that name in the release manifest. A new name has no inherited limit. Reuse one definition across all tasks sharing a queue.
-
-## Schedule a one-time delay
+- **Calling `indexBatch.trigger(input)` directly**: The SDK runs your `concurrency.key(input)` function automatically and attaches `concurrencyKey` for you!
+- **Calling `tasks.trigger("index.batch", input, ...)` by string ID** (for example from a separate Next.js repo that doesn’t import the worker module): Pass `concurrencyKey` explicitly in options:
 
 ```ts
 import { tasks } from "@flaretask/sdk"
 
-const input = { rows: [1, 3] }
-await tasks.trigger("report.summary", input, { delay: "1h30m" })
-
-const tomorrow = new Date(Date.now() + 86_400_000)
-await tasks.trigger("report.summary", input, { runAt: tomorrow, tags: ["report"] })
+await tasks.trigger(
+  "index.batch",
+  { workspaceId: "ws_42", documentIds: ["doc_1", "doc_2"] },
+  {
+    concurrencyKey: "workspace:ws_42",
+    idempotencyKey: "index:ws_42:batch_99",
+  },
+)
 ```
 
-`delay` accepts seconds, `"500ms"`, `"25s"`, `"2m"`, `"24h"`, `"3d"`, `"1w"`, and compound durations, as well as a `Date` or ISO timestamp. Use `runAt` for a specific point in time. The legacy `delaySec` field uses whole seconds. Choose one time field per request.
+> [!TIP] Waiting jobs don’t waste retry attempts or hold slots
+> Extra jobs stay safely in `queued` until a slot opens. Even better: runs waiting for a retry backoff (`retry_wait`) and [workflows](./workflows) paused at `ctx.sleep` or `ctx.waitForApproval` automatically **release** both their queue and customer concurrency slots so other work keeps moving!
 
-A run becomes eligible when the delay expires. The actual start depends on capacity and concurrency limits. A time in the past makes the run eligible immediately. Find pending runs using the `DELAYED` filter in [`runs.list`](./runs). For recurring work, use [Cron](./schedules).
+## 2. Schedule a one-time delay (`delay` or `runAt`)
 
-## Choose an idempotency key
+Want to send an onboarding check-in email 24 hours after signup, or expire an unpaid cart in 30 minutes? Pass `delay` or `runAt` when triggering any task:
 
-Within a project and environment, give each business event a stable key such as `index.batch:workspace-7:batch-12`. Preserve the task ID and exact serialized input when retrying a request.
+```ts
+import { tasks } from "@flaretask/sdk"
 
-| Situation | Result |
+// Run 24 hours from now
+await tasks.trigger("email.followup", { userId: "u_123" }, {
+  delay: "24h",
+  tags: ["onboarding"],
+})
+
+// Or run at a specific Date / UTC timestamp
+const launchDate = new Date("2027-02-01T09:00:00Z")
+await tasks.trigger("campaign.announce", { campaignId: "feb-launch" }, {
+  runAt: launchDate,
+})
+```
+
+- `delay` accepts `"500ms"`, `"30s"`, `"15m"`, `"24h"`, `"7d"`, `"1w"`, compound strings like `"1h30m"`, or seconds.
+- Need to cancel a delayed job before it fires (for example, the user already completed checkout)? Save the returned `runId` and call [`await runs.cancel(runId)`](./runs)!
+- Need a job that repeats every day or every hour? Use [`schedules.task` (Cron)](./schedules) instead.
+
+## 3. Prevent duplicate runs (`idempotencyKey`)
+
+Users double-click buttons, mobile networks retry POST requests, and webhook providers (like Stripe or GitHub) often deliver the same event more than once. Pass a stable `idempotencyKey` tied to the business event so FlareTask only creates one run:
+
+```ts
+const handle = await tasks.trigger(
+  "invoice.generate",
+  { orderId: "ord_881" },
+  {
+    idempotencyKey: "invoice:ord_881",
+    idempotencyKeyTTL: "7d",
+  },
+)
+
+if (handle.deduplicated) {
+  console.log("Already triggered earlier, reusing run:", handle.runId)
+}
+```
+
+| What happens when you pass `idempotencyKey` | Platform response |
 | --- | --- |
-| No key provided | Each submission receives a fresh key |
-| Active key, same task and input, original run retained | Returns the original `runId` and release with `deduplicated: true` |
-| Active key, different task or input hash | HTTP 409 with `IDEMPOTENCY_CONFLICT` |
-| Expired key | A new run can be created even while the original is active |
+| No key provided | Every call creates a brand-new run |
+| Same key + **same task & JSON input** (within TTL) | Returns the existing `runId` with `deduplicated: true` |
+| Same key + **different task or changed JSON input** | Throws `409 IDEMPOTENCY_CONFLICT` so accidental bugs don't silently reuse stale results |
+| Key TTL expired (default `7d`, max `365d`) | Starts a new run |
 
-The window starts when the run is created and defaults to 7 days. Set `idempotencyKeyTTL` to a duration string or seconds, or use `idempotencyKeyTtlSec` for whole seconds. The maximum is 365 days. The scheduler retains the original run through this window, even if it exceeds the usual retention period. Use a unique constraint in your own database for long-term deduplication.
-
-The input hash depends on serialized JSON. Even a change in property order can cause a conflict. Changing tags, the delay, or the queue does not update an existing run. To reschedule, confirm that the original was cancelled and submit with a fresh key.
+> [!DETAILS] Advanced: multi-shard concurrency & database uniqueness
+> - **Single-shard default vs multi-shard scaling**: Guided Cloudflare deployments use a single scheduler shard, where queue and `concurrencyKey` limits are exact across your environment. If you configure multiple scheduler shards for high-throughput custom deployments, FlareTask automatically co-locates runs sharing a `concurrencyKey` or `queue` onto the same shard; avoid using queue concurrency alone as a strict distributed mutex across unrelated keys.
+> - **Protect external side effects too**: `idempotencyKey` deduplicates *submissions*, while an automatic retry after a mid-flight network drop re-executes `run()`. For sensitive writes (like charging a card or inserting an order row), also pass `ctx.idempotencyKey` or a unique order ID to Stripe / your database!

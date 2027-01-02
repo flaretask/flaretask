@@ -1,131 +1,82 @@
-# Troubleshooting runs
+# Troubleshooting & FAQ
 
-Start with the `runId` and use the run detail to locate the problem in release selection, queuing, execution or result delivery. Check for prior side effects before retrying or replaying work.
+Stuck during setup, local dev or your first cloud deployment? Start with the matching symptom below.
 
-## Node.js version or undici startup error
+## 1. "`npm create` or `npm run dev` says my Node.js version is too old" (or fails in `undici`)
 
-Run `node -v` in the terminal where you start FlareTask. Use **Node.js 24** (minimum 22.19.0). On Node 20, the 0.2.0 starter can fail in `undici` at `createZstdDecompress.bind` before the Dashboard opens.
+Check your active Node.js version in the same terminal window:
 
-Keep your existing project. If you use nvm, run these commands in the project directory.
+```sh
+node -v
+```
+
+- **Local FlareTask runner & CLI (`npm run dev`, `npm run deploy`)**: Requires **Node.js 24** (minimum `22.19.0`), because Cloudflare’s local Miniflare simulator uses modern Node APIs.
+- **Your own website backend (`@flaretask/sdk` only)**: Works on **Node.js 20, 22 and 24**, so you don’t have to upgrade an existing Node 20 Next.js server just to trigger jobs!
+
+If you use `nvm` (or `fnm`), switch your task project terminal to Node 24 without rebuilding your project:
 
 ```sh
 nvm install 24
 nvm use 24
-node -v
 npm run dev
 ```
 
-For a single session with dependencies already installed, run `npx node@24 packages/local/dist/index.mjs dev`. This leaves your default Node.js version unchanged.
+*(Don't use `nvm`? You can also run a one-off session with `npx node@24 packages/local/dist/index.mjs dev` inside `my-jobs`.)*
 
-## Check the starter first
+## 2. "`npm run deploy` stopped halfway through setup"
 
-If the version check stopped `npm create` before creating a project, switch to Node.js 24 and retry the [quickstart](./quickstart). If the destination exists, choose a new directory for a new project. If dependency installation failed, fix npm connectivity and run `npm install` inside the project. A ZIP download also requires this install step.
+For a complete step-by-step walkthrough of every Cloudflare prerequisite and deployment error message, see the dedicated **[Deploy guide & FAQ](./deploy-guide)**. First check these three common causes—and keep `.flaretask/` intact so FlareTask knows which cloud resources were already created:
 
-Run `npm run demo` from the project folder. This command exits after printing the result. For a persistent Dashboard, start `npm run dev` or `npm run tour` and use the link printed by this session. Stop other sessions in this folder before starting again. To archive local history, stop the launcher and run `npm run reset`.
+1. **Cloudflare account prerequisites**: Open the [Cloudflare dashboard](https://dash.cloudflare.com/) and verify that **Workers Paid** is active, **Workers & Pages** has a `workers.dev` subdomain initialized once, and **R2** is enabled.
+2. **Browser didn’t open for sign-in**: Run `npm run deploy` in a regular terminal on a machine with a browser, click **Allow** on the Wrangler authorization page, and return to the terminal.
+3. **Transient network hiccup on first container boot**: Simply run `npm run deploy` again from the **exact same folder**—it safely resumes from the saved state in `.flaretask/`.
 
-## Fetch details, logs and artifacts
+## 3. "`process.env.MY_API_KEY` is missing inside my task!"
 
-On the server, set `TASK_PLATFORM_API_URL`, `TASK_PLATFORM_API_KEY` and `RUN_ID`. Use credentials from the same project environment as the run.
+Variables inside your Next.js `.env.local` stay on your Next.js server—they are **not** uploaded to Cloudflare Containers.
 
-```sh
-curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/runs/$RUN_ID"
-curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/runs/$RUN_ID/logs"
-curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/runs/$RUN_ID/artifacts"
-```
+- **In the cloud**: Run `npm run dashboard`, open the **Secrets** tab, and add `MY_API_KEY` there (or use `npx flaretask secrets sync`—see [API keys & secrets](./secrets)).
+- **Locally in `npm run dev`**: Cloud secrets are never downloaded to dev machines. Pass a test key locally with `NODE_OPTIONS="--env-file=.env.dev" npm run dev`.
 
-The detail endpoint reads scheduler state. Lists and dead letters use asynchronous indexes and can briefly lag behind. Managed and self-hosted runners upload at most 500 buffered log entries at the end of an attempt. The log endpoint reads up to 50 R2 chunks per request. Check the local terminal for development output. Refresh the artifact list to obtain new download URLs when links expire.
+## 4. "`404 TASK_NOT_IN_RELEASE` when triggering from my website"
 
-## Locate the issue by state
+Your cloud deployment doesn’t have a task with that ID yet. Check three quick things:
+1. **Did you deploy your latest changes?** Adding or renaming a task locally only takes effect in the cloud after you run `npm run deploy` (or `npx flaretask deploy`).
+2. **Is the task exported directly from `workers/`?** Make sure your file inside `workers/` exports the task (`export const myTask = task({ id: "my.task", ... })`) using a plain string literal `id`. Run `npm run scan` (or `npx flaretask scan`) to verify FlareTask discovers it.
+3. **Do your website’s environment variables match this project?** Run `npm run env` in your task folder and make sure your website’s `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` match.
 
-| State | What to check |
+## 5. "`flaretask: command not found` in my terminal"
+
+FlareTask isn’t installed globally on your system—and doesn’t need to be!
+- **Inside a `create-flaretask` starter (`my-jobs`)**: Use `npm run dev`, `npm run deploy`, `npm run trigger`, `npm run dashboard`, `npm run env` and `npm run remove`, or prefix direct CLI commands with `npx flaretask ...` (for example `npx flaretask runs list`).
+- **Inside an existing Next.js / Node.js project**: Install `@flaretask/cli` (`npm install --save-dev @flaretask/cli`) and run commands with `npx flaretask ...` (such as `npx flaretask scan` or `npx flaretask logs <runId> --follow`).
+
+## 6. "My run stayed in `queued` or `leased` for several seconds"
+
+- **First run after idle (cold start)**: When no tasks have run recently, Cloudflare boots a fresh Container instance, which takes a few seconds before entering `running`. Subsequent back-to-back runs reuse the warm container in milliseconds.
+- **Many jobs running at once**: Guided deployments default to **4 concurrent container instances** (`--cap 4`). For high-concurrency lightweight I/O tasks (LLM API calls, emails, webhooks), set `machine: "io"` (or `pool: "worker"`) to multiplex up to **16 concurrent runs per container**! For heavy CPU/memory jobs, scale container capacity with `npm run deploy -- --cap 8`.
+- **Custom queue limit**: Check whether your task sets a `queue({ concurrencyLimit: 1 })` or `concurrency: { limit: 1 }` per customer—see [Concurrency & delays](./queues).
+
+## 7. Quick error code guide
+
+Open any failed run in `npm run dashboard` (or run `npx flaretask runs inspect <runId>` and `npx flaretask logs <runId>`) and match the error code below:
+
+| Error code / HTTP status | Plain-English cause & how to fix it |
 | --- | --- |
-| `waiting_release` | Check the selected release. An expired wait window produces `RELEASE_WAIT_TIMEOUT` |
-| `scheduled` | Check the scheduled timestamp and client time zone. The SDK filter `DELAYED` maps to this state |
-| `queued` | Verify that a runner is connected to the right pool with a free slot. Check the queue and concurrency key limits |
-| `leased` | The scheduler is waiting for acknowledgement. The window is 45 seconds for managed execution and 20 seconds for self-hosted and development runners |
-| Long-running `running` | Check external request timeouts, heartbeats and parent-child dependencies. A parent using `triggerAndWait` holds a slot. Check child capacity |
-| `waiting` | Inspect `waitingFor.kind` and `waitDeadlineMs`. A workflow releases capacity until a timer, event or child wakes it |
-| `retry_wait` | The last attempt failed and the scheduler is waiting for the backoff interval |
-| `failed` | Inspect `error.code`, `error.message`, `attemptCount` and the release's `retry` policy |
+| `SCHEMA_VALIDATION_ERROR` | The JSON passed to `tasks.trigger(...)` didn't match your task's Zod `schema`. Fix the caller's input (validation errors never auto-retry) |
+| `ABORT_TASK_RUN` | Your task threw `AbortTaskRunError` intentionally to stop without retrying. Read `error.message` in the Dashboard |
+| `401` or `403` | `TASK_PLATFORM_API_KEY` is missing, copied with extra spaces/quotes, or belongs to a different environment |
+| `409 IDEMPOTENCY_CONFLICT` | You reused the same `idempotencyKey` with a **different** task ID or different JSON input. Use a unique key per distinct business event (e.g. `order:${orderId}:v${revision}`) |
+| `WORKFLOW_BLOCKING_WAIT` | Inside a `workflow()`, replace `childTask.triggerAndWait(...)` with `await ctx.run(childTask, input)` so waiting frees the container slot |
+| `WORKFLOW_REPLAY_ERROR` | A workflow changed step order on resume, used `Promise.all` across waits, or forgot `await` on a `ctx.*` call—see [Workflow rules](./workflows) |
+| `ACK_TIMEOUT` / `LEASE_EXPIRED` | The container or self-hosted runner disconnected or ran out of memory mid-run. FlareTask automatically retries if attempts remain; check logs or raise `machine` / `maxDuration` |
 
-## A workflow did not resume
-
-Check [run details](./runs) before resending anything. For an event, compare the name and original `waitKey` with `waitingFor`. An [event response](./http-runs) with `accepted: false` can indicate an expired or replaced wait. If a delivery was accepted early, it can remain buffered until the workflow reaches a matching wait. An approval expects `true` or `false`. Reuse the exact payload and idempotency key on a transport retry.
-
-| Code | Action |
-| --- | --- |
-| `WORKFLOW_UNSUPPORTED` | Upgrade the SDK, CLI, control plane and runners together. Rebuild and check that the release marks this task `workflow: true` |
-| `WORKFLOW_BLOCKING_WAIT` | Replace an in-workflow `triggerAndWait` with `await ctx.run(child, input)` |
-| `WORKFLOW_REPLAY_ERROR` | Check for duplicate step names, missing `await`, overlapping operations or nondeterministic branches. Check for edits to local dev source during a wait |
-| `WORKFLOW_EVENT_TIMEOUT` | Verify the delivery time and handle `WorkflowEventTimeoutError` inside the workflow if expiry is expected |
-| `WORKFLOW_CHILD_FAILED` | Inspect the child's run and retry policy. Catch `WorkflowChildError` for a fallback |
-
-## Requests rejected or execution interrupted
-
-| Code | Action |
-| --- | --- |
-| `401` or `403` | Check the key's environment, read token scope and runner credentials. For `POOL_NOT_AUTHORIZED` also check pool type and allowed projects |
-| `404 RELEASE_NOT_FOUND` or `TASK_NOT_IN_RELEASE` | Check the default release, pinned release and task ID. Republish if needed |
-| `409 IDEMPOTENCY_CONFLICT` | The key belongs to another task or payload. Compare the business event and serialized input before considering a new key |
-| `409 RUNNER_ALREADY_CONNECTED` | An identically named runner is online in this pool. Stop the duplicate process or register a separate ID per machine |
-| `410 RELEASE_DEPRECATED` | The specified release has stopped accepting new runs. Select a `ready` release |
-| `ACK_TIMEOUT` or `LEASE_EXPIRED` | Check cold starts, WebSocket disconnects, HTTP callbacks and heartbeats. Late results from expired leases are rejected |
-| `SUPERVISOR_BOOTSTRAP_ERROR` or `AGENT_EXECUTION_ERROR` | Check signed downloads, R2 archives, digests, native dependency architecture and cache permissions |
-| `SCHEMA_VALIDATION_ERROR` | Correct the input at the source and trigger again. Schema failures are not automatically retried |
-
-## Control retries
-
-The default policy permits three attempts including the first. Exponential backoff starts at two seconds, doubles each time and caps the base interval at 120 seconds, with additional random jitter. Set `retry` on the task definition for fixed intervals.
-
-```ts
-import { task } from "@flaretask/sdk"
-
-export const refresh = task({
-  id: "cache.refresh",
-  retry: {
-    maxAttempts: 3,
-    backoff: "fixed",
-    initialDelayMs: 5000,
-    randomize: false,
-  },
-  async run(input: { key: string }) {
-    return { key: input.key }
-  },
-})
-```
-
-Throwing `AbortTaskRunError` or returning `{ skipRetrying: true }` from `catchError` stops further attempts. Protect external writes with business-level idempotency, especially when a request may have reached its destination before the runner lost the response.
-
-## Recover dead letters
-
-```sh
-curl -fsS -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/dlq"
-```
-
-The endpoint returns the 100 most recent dead letters for the current project environment. Check whether the original release is available and whether business data has already been written before choosing a recovery path.
-
-**Replay creates a new run with the original input and release by default.** It also carries over the original pool, queue, concurrency key and tags. Confirm it is safe to repeat external effects before continuing.
-
-```sh
-curl -fsS -X POST -H "Authorization: Bearer $TASK_PLATFORM_API_KEY" \
-  "$TASK_PLATFORM_API_URL/v1/runs/$RUN_ID/replay"
-```
-
-Use `runs.replay(runId, { releaseMode: "latest" })` for a fix in the current default release, or provide a replacement `input` to correct the payload. If stored input is unavailable, verify the original data in your own system before supplying a replacement. Keep both run IDs. See [replay errors and request options](./http-runs).
-
-## Common limits
-
-| Parameter | Range or behavior |
-| --- | --- |
-| Attempt timeout | 1 to 604800 seconds, default 300 seconds |
-| Lease | 15 to 600 seconds, default 60 seconds. Runners must renew active leases |
-| `maxAttempts` | 1 to 20 attempts |
-| Input | JSON larger than 128 KiB is stored in R2. Check that the runner can fetch the signed URL |
-| Tags | Up to 16 per run, 1 to 64 characters each |
-| Idempotency key | 1 to 256 characters with a default lifetime of seven days |
-
-For build or connection issues, see [Project configuration](./config) and [Runners](./runners).
+> [!DETAILS] System limits reference
+> | Setting | Default & allowed range |
+> | --- | --- |
+> | Task `maxDuration` | Default `5m` (300s), configurable from `1s` up to `7d` (604,800s) |
+> | Task `retry.maxAttempts` | Default `3` attempts (initial run + 2 retries), configurable `1–20` |
+> | Input, output & bundle size | Inputs/outputs over `128 KiB` offload to R2 (archived outputs remain downloadable for `30 days`); single PUT uploads cap at `64 MiB` and R2 Multipart Uploads support up to `512 MiB` |
+> | Streamed logs per attempt | Flushed live every `2.5s`, up to `5,000` log lines per attempt (API paginates up to `2,500` R2 chunks with `?cursor=` delta polling) |
+> | `tags` per run | Up to `16` tags, `1–64` characters each |
+> | `idempotencyKey` | `1–256` characters, remembered for `7 days` by default (up to `365d`) |

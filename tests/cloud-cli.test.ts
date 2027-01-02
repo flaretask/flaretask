@@ -10,6 +10,7 @@ const apply = ["--apply", "--confirm", "demo"];
 const destroy = ["--apply", "--confirm", "delete:demo"];
 const pinned = "registry.cloudflare.com/" + account + "/base@sha256:" + "b".repeat(64);
 const runId = "run_s0_0000000000000000000";
+const supervisorKey = "platform/supervisor/runtime-supervisor.mjs";
 
 // Exercise both the lifecycle and the HTTP adapter. Requests never leave this fake account.
 // Simulate Wrangler applying the real migration SQL to a fresh in-memory D1 catalog.
@@ -24,8 +25,13 @@ function sandbox() {
   const log: string[] = [];
   const resources: Record<string, any> = {};
   const tags = new Set<string>();
+  const objects = new Set<string>();
+  const listing = vi.fn((keys: string[]) => Response.json({
+    success: true, result: keys.map(key => ({ key, etag: "abc", size: 123 })),
+  }));
   const faults = { migrate: false, afterPublish: false, bucketNotEmpty: false, health: false, key: false,
-    newWorkerDuringMigration: false, cascadeAppDeletion: false, smokeError: "" };
+    newWorkerDuringMigration: false, cascadeAppDeletion: false, smokeError: "",
+    keepWorker: false, replaceBucket: false, failedBundle: "", addAfterDelete: "" };
   const changes: string[] = [];
   let migrated = false;
   let supervisor: Uint8Array | null = null;
@@ -85,10 +91,22 @@ function sandbox() {
       if (faults.key && sql.startsWith("INSERT OR IGNORE INTO api_keys")) return new Response(null, { status: 500 });
       return cf([{ success: true, results: rows }]);
     }
-    if (p === "/r2/buckets/" + names.bucket + "/objects/platform/supervisor/runtime-supervisor.mjs") {
+    const objectPath = "/r2/buckets/" + names.bucket + "/objects";
+    if (p === objectPath && method === "GET") {
+      expect(url.search).toMatch(/^\?limit=1000(?:&cursor=[^&]+)?$/);
+      return listing(supervisor ? [supervisorKey, ...objects] : [...objects], url.searchParams.get("cursor"));
+    }
+    if (p === objectPath + "/" + supervisorKey) {
       if (method === "PUT") supervisor = init.body;
       if (method === "DELETE") supervisor = null;
       return method === "GET" && !supervisor ? missing() : new Response(supervisor);
+    }
+    if (p.startsWith(objectPath + "/") && method === "DELETE") {
+      const key = p.slice(objectPath.length + 1);
+      if (faults.failedBundle === key) return new Response(null, { status: 503 });
+      expect(objects.delete(key)).toBe(true);
+      if (faults.addAfterDelete) objects.add(faults.addAfterDelete);
+      return new Response(null, { status: 204 });
     }
     if (method === "DELETE" && p === "/queues/queue-id/consumers/consumer-id") {
       expect(resources.queue.consumers[0].script).toBe(names.worker);
@@ -111,9 +129,10 @@ function sandbox() {
     }
     if (method === "DELETE") {
       if (kind === "worker" && resources.queue?.consumers.length) return new Response(null, { status: 403 });
-      if (kind === "bucket" && faults.bucketNotEmpty) return new Response(null, { status: 409 });
+      if (kind === "bucket" && (faults.bucketNotEmpty || objects.size || supervisor)) return new Response(null, { status: 409 });
       expect(p.split("/").pop()).toBe(({ worker: names.worker, app: "app-id", queue: "queue-id", bucket: names.bucket, db: "db-id" } as any)[kind]);
-      delete resources[kind];
+      if (kind !== "worker" || !faults.keepWorker) delete resources[kind];
+      if (kind === "worker" && faults.replaceBucket) resources.bucket.creation_date = "2026-04-01T00:00:00Z";
       if (kind === "worker" && faults.cascadeAppDeletion) delete resources.app;
       return cf({});
     }
@@ -143,7 +162,7 @@ function sandbox() {
     }
     expect(args).toEqual(["deploy"]);
     expect(config.vars).toMatchObject({ ENVIRONMENT: "production", MANAGED_CONTAINER_ROUTE: "durable_object",
-      MANAGED_MAX_INSTANCES: "1", CONTROL_PLANE_CALLBACK_URL: "https://" + names.worker + ".sandbox.workers.dev" });
+      MANAGED_MAX_INSTANCES: String(state().cap), CONTROL_PLANE_CALLBACK_URL: "https://" + names.worker + ".sandbox.workers.dev" });
     expect(config.vars).not.toHaveProperty("LOCAL_RUNNER_AUTH_BYPASS");
     expect(config.durable_objects.bindings).toHaveLength(5);
     expect(config.migrations).toHaveLength(2);
@@ -161,12 +180,149 @@ function sandbox() {
     resources.app = { name: names.app, id: "app-id", durable_objects: { namespace_id: "app-id" }, scheduling_policy: "durable_object" };
   });
   const providerFactory = vi.fn((record, environment) => cloudProvider(record, environment, { fetchImpl, invoke }));
-  const run = (command: string, ...args: string[]) => runCloud([command, "--name", "demo", ...args], {
-    base, env, log: (line: string) => log.push(line), providerFactory, build: async () => bundle,
-  });
-  return { run, read, state, dir, db, env, log, resources, tags, changes, faults, fetchImpl, invoke,
+  const options = { base, env, log: (line: string) => log.push(line), providerFactory, build: async () => bundle };
+  const run = (command: string, ...args: string[]) => runCloud([command, "--name", "demo", ...args], options);
+  const remove = (...args: string[]) => runCloud(["destroy", "--name", "demo", ...args], { ...options, removeProjectBundles: true });
+  return { run, remove, objects, listing, read, state, dir, db, env, log, resources, tags, changes, faults, fetchImpl, invoke,
     nextBuild: () => { bundle = new Uint8Array([4, 5, 6]); } };
 }
+
+describe("guided removal of project bundles", () => {
+  async function installed() {
+    const s = sandbox();
+    await s.run("plan", "--save", "--image", pinned);
+    await s.run("setup", ...apply);
+    const { names } = s.state();
+    const prefix = `tenants/${names.tenant}/projects/${names.project}/bundles/`;
+    const bundles = ["code", "deps-linux-amd64", "deps-linux-arm64"].map(kind => prefix + kind + "/" + "a".repeat(64) + ".tar.gz");
+    for (const key of bundles) s.objects.add(key);
+    s.changes.length = 0;
+    return { ...s, names, bundles, prefix };
+  }
+
+  it("requires confirmation and removes only reviewed files, after the Worker and before the Supervisor", async () => {
+    const s = await installed();
+    const receipt = s.state();
+    await s.remove();
+    await expect(s.remove(...apply)).rejects.toThrow(/delete:demo/);
+    expect(s.listing).not.toHaveBeenCalled();
+    expect(s.changes).toEqual([]);
+    await s.remove(...destroy);
+    const deleted = s.changes.map(p => p.split("/objects/").at(-1));
+    expect(deleted.filter(p => s.bundles.includes(p!))).toEqual(s.bundles);
+    expect(deleted.indexOf(s.bundles[0])).toBeGreaterThan(deleted.indexOf("DELETE /workers/workers/" + s.names.worker));
+    expect(deleted.indexOf(supervisorKey)).toBeGreaterThan(deleted.indexOf(s.bundles[2]));
+    expect(s.listing).toHaveBeenCalledTimes(3);
+    expect(s.state()).toMatchObject({ phase: "destroyed", ids: receipt.ids, names: receipt.names });
+    expect(s.objects.size).toBe(0);
+    expect(s.resources).toEqual({});
+  });
+
+  it("keeps ordinary CLI destroy from removing release archives", async () => {
+    const s = await installed();
+    await expect(s.run("destroy", ...destroy)).rejects.toThrow(/409/);
+    expect([...s.objects]).toEqual(s.bundles);
+    expect(s.listing).not.toHaveBeenCalled();
+    await s.remove(...destroy);
+    expect(s.state().phase).toBe("destroyed");
+  });
+
+  it("cleans up task logs, claim-check inputs, attempt artifacts and paginated R2 listings during guided removal", async () => {
+    const s = await installed();
+    const projectBase = `tenants/${s.names.tenant}/projects/${s.names.project}/`;
+    const runtimeFiles = [
+      `${projectBase}logs/run_s0_0mycll8nlvut0pwv97d/att_01/1735776000000-a1b2c3d4.ndjson`,
+      `${projectBase}inputs/${"b".repeat(64)}.json`,
+      `${projectBase}runs/run_s0_0mycll8nlvut0pwv97d/attempts/att_01/__output.json`,
+      `${projectBase}runs/run_s0_0mycll8nlvut0pwv97d/attempts/att_01/report.pdf`,
+    ];
+    for (const f of runtimeFiles) s.objects.add(f);
+    for (let i = 0; i < 1002; i++) {
+      s.objects.add(`${projectBase}inputs/${sha("pad-" + i)}.json`);
+    }
+    // Simulate >1000 objects paginated across 2 R2 pages when listing before & after deletion
+    s.listing.mockImplementation((keys: string[], cursor?: string | null) => {
+      if (keys.length < 1000) {
+        return Response.json({ success: true, result: keys.map(key => ({ key, etag: "abc", size: 10 })) });
+      }
+      if (!cursor) {
+        return Response.json({
+          success: true,
+          result: keys.slice(0, 1000).map(key => ({ key, etag: "abc", size: 10 })),
+          result_info: { is_truncated: true, cursor: "page-2" },
+        });
+      }
+      expect(cursor).toBe("page-2");
+      return Response.json({
+        success: true,
+        result: keys.slice(1000).map(key => ({ key, etag: "p2", size: 5 })),
+        result_info: { is_truncated: false },
+      });
+    });
+
+    await s.remove(...destroy);
+    expect(s.objects.size).toBe(0);
+    expect(s.state().phase).toBe("destroyed");
+  });
+
+  it("leaves a working deployment intact when even one object belongs elsewhere or has a malformed key", async () => {
+    const s = await installed();
+    const key = s.bundles[0]!;
+    for (const other of ["personal.txt", supervisorKey + ".bak", s.prefix + "logs/abc", key.replace(s.names.tenant, "other"),
+      key.replace(s.names.project, s.names.project + "-sibling"), key.replace("code/", "../code/"), key + "?x=1",
+      key.replace("code", "deps-linux-x86"), key.replace("a".repeat(64), "A".repeat(64)), key.replace("a".repeat(64), "a".repeat(63))]) {
+      s.objects.add(other);
+      await expect(s.remove(...destroy)).rejects.toThrow(/Unexpected files/);
+      expect(s.objects.delete(other)).toBe(true);
+    }
+    expect(s.state().phase).toBe("ready");
+    expect(s.changes).toEqual([]);
+  });
+
+  it("fails closed on malformed, truncated, full, or inconsistent inventories", async () => {
+    const s = await installed();
+    const result = [supervisorKey, ...s.bundles].map(key => ({ key }));
+    const full = Array.from({ length: 1000 }, (_, i) => ({ key: s.prefix + "code/" + sha(String(i)) + ".tar.gz" }));
+    for (const body of [{ result: null }, { result: [null] }, { result: full }, { result, cursor: "more" },
+      { result, truncated: true }, { result, result_info: { cursor: "more" } }, { result: [...result, ...result] },
+      { result: result.slice(1) }, { result: [{ key: s.bundles[0], size: -5 }] }]) {
+      s.listing.mockImplementationOnce(() => Response.json({ success: true, ...body }));
+      await expect(s.remove(...destroy)).rejects.toThrow(/complete list|Unexpected files|Supervisor changed/);
+    }
+    expect(s.state().phase).toBe("ready");
+    expect(s.changes).toEqual([]);
+  });
+
+  it.each(["keepWorker", "replaceBucket", "changedObjects"] as const)("revalidates ownership before any object deletes (%s)", async fault => {
+    const s = await installed();
+    if (fault === "changedObjects") {
+      s.listing.mockImplementation(keys => Response.json({ success: true,
+        result: keys.map(key => ({ key, etag: s.resources.worker ? "before" : "after" })) }));
+    } else s.faults[fault] = true;
+    await expect(s.remove(...destroy)).rejects.toThrow(/pending|ownership|files changed/i);
+    expect(s.changes.some(c => c.includes("/objects/"))).toBe(false);
+    expect([...s.objects]).toEqual(s.bundles);
+    expect(s.state().phase).toBe("destroying");
+  });
+
+  it("resumes a partial deletion, preserving the Supervisor when a new unknown object appears", async () => {
+    const s = await installed();
+    s.faults.failedBundle = s.bundles[1]!;
+    await expect(s.remove(...destroy)).rejects.toThrow(/503/);
+    expect([...s.objects]).toEqual(s.bundles.slice(1));
+    expect(s.state().phase).toBe("destroying");
+    s.faults.failedBundle = "";
+    s.faults.addAfterDelete = "unrelated.txt";
+    await expect(s.remove(...destroy)).rejects.toThrow(/Unexpected files/);
+    expect([...s.objects]).toEqual(["unrelated.txt"]);
+    expect(s.changes.some(c => c.includes(supervisorKey))).toBe(false);
+    expect(s.resources.db).toBeDefined();
+    s.objects.clear();
+    await s.remove(...destroy);
+    expect(s.changes.filter(c => c.startsWith("DELETE /workers/workers/"))).toHaveLength(1);
+    expect(s.state().phase).toBe("destroyed");
+  });
+});
 
 describe("isolated cloud lifecycle", () => {
   it("defaults to offline operation and refuses incomplete or inconsistent consent", async () => {
@@ -203,11 +359,17 @@ describe("isolated cloud lifecycle", () => {
     expect(first.tags).toEqual(["wrangler-v0"]);
     const row = s.db.prepare("SELECT key_hash,scopes_json FROM api_keys").get()!;
     expect(row.key_hash).toBe(sha(project));
-    expect(JSON.parse(row.scopes_json as string)).toEqual(["releases:read", "releases:write", "runs:read", "runs:write"]);
+    expect(JSON.parse(row.scopes_json as string)).toEqual([
+      "releases:read", "releases:write",
+      "runs:read", "runs:write", "runs:input:read",
+      "secrets:read", "secrets:write",
+      "runners:revoke",
+    ]);
     await s.run("doctor", "--remote");
     await expect(s.run("setup", ...apply)).rejects.toThrow(/upgrade/);
     s.nextBuild();
-    await s.run("upgrade", ...apply);
+    await s.run("upgrade", "--cap", "6", ...apply);
+    expect(s.state().cap).toBe(6);
     expect(s.state().ids).toEqual(first.ids);
     expect(s.state().supervisor).not.toBe(first.supervisor);
     expect(s.state().tags).toHaveLength(2);

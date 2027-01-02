@@ -554,6 +554,20 @@ try {
   await page.waitForURL("**/zh/docs/quickstart")
   await page.locator("article [data-copy]").first().click()
   assert.equal(await clipboardText(page), quickstart)
+  for (const [i, command] of quickstart.split("\n").entries()) {
+    await page.locator("article .command-list").first().locator("[data-line]").nth(i).click()
+    assert.equal(await clipboardText(page), command)
+  }
+  await page.locator('article .pager a[href="/zh/docs/deploy"]').click()
+  await page.waitForURL("**/zh/docs/deploy")
+  for (const [i, command] of ["npm run deploy", "npm run trigger", "npm run dashboard"].entries()) {
+    await page.locator("article [data-copy]").nth(i).click()
+    assert.equal(await clipboardText(page), command)
+  }
+  await page.locator('article .pager a[href="/zh/docs/customize"]').click()
+  await page.waitForURL("**/zh/docs/customize")
+  await page.locator('article .pager a[href="/zh/docs/connect"]').click()
+  await page.waitForURL("**/zh/docs/connect")
   await page.locator("[data-search]").click()
   await page.locator("dialog input").fill(createCommand)
   await page.locator('#matches a[href^="/zh/docs/quickstart"]').first().waitFor()
@@ -628,7 +642,7 @@ try {
   assert.equal(paused.animate, false)
   assert.ok(paused.active > 0)
   await page.locator(".deploy-line [data-copy]").click()
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "flaretask deploy")
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "npm run deploy")
   const zip = await page.request.get("/flaretask-starter.zip")
   assert.equal(zip.status(), 200)
   assert.ok((await zip.body()).equals(fs.readFileSync("dist/flaretask-starter.zip")))

@@ -63,13 +63,17 @@ let timeout
 for (const btn of all("[data-copy], [data-copy-id]"))
   btn.onclick = async () => {
     const copyId = btn.hasAttribute("data-copy-id")
-    const code = copyId ? q("[data-run-id]") : q("code", btn.closest(".block"))
+    const code = copyId ? q("[data-run-id]")
+      : btn.hasAttribute("data-line") ? btn.previousElementSibling
+      : q("code", btn.closest(".block"))
     const msg = q(".toast")
     try {
       await navigator.clipboard.writeText(code.textContent)
       if (btn.closest(".install-line")) {
         btn.classList.add("copied")
         setTimeout(() => btn.classList.remove("copied"), 1900)
+        msg.textContent = t("Command copied", "命令已复制")
+      } else if (btn.hasAttribute("data-line")) {
         msg.textContent = t("Command copied", "命令已复制")
       } else {
         msg.textContent = copyId ? t("Run ID copied", "已复制运行 ID") : t("Code copied", "代码已复制")

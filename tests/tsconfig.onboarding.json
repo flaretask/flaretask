@@ -12,6 +12,7 @@
     "../scripts/local-soak.ts",
     "../examples/integrations/**/*.ts",
     "../examples/website-screenshot/**/*.ts",
-    "cli-operations.test.ts"
+    "cli-operations.test.ts",
+    "cto-audit-regressions.test.ts"
   ]
 }

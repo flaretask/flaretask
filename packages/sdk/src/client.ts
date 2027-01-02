@@ -258,7 +258,15 @@ async function hydratePayloadRef<T>(
   if (!res.ok) {
     throw new TaskApiError("Failed to fetch R2 output", res.status, await res.text());
   }
-  return (await res.json()) as T;
+  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  if (ref.sha256 && globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", rawBytes);
+    const actualHex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    if (actualHex !== ref.sha256.toLowerCase()) {
+      throw new Error(`R2 output SHA-256 mismatch for "${ref.r2Key}"`);
+    }
+  }
+  return JSON.parse(new TextDecoder().decode(rawBytes)) as T;
 }
 
 function isTerminalStatus(status: RunStatus): boolean {
@@ -523,6 +531,35 @@ export class TasksClient {
 
   async retrieveRun(runId: string, options?: { publicAccessToken?: string }): Promise<RunDetail> {
     return this.getRun(runId, options);
+  }
+
+  /**
+   * Retrieves a run AND transparently downloads & SHA-256-verifies outputs >128 KiB stored in R2.
+   * Ideal for Next.js Server Actions / API status polling endpoints.
+   */
+  async retrieveOutput<TOutput = unknown>(
+    runOrId: string | RunDetail,
+    options?: { publicAccessToken?: string; signal?: AbortSignal }
+  ): Promise<{
+    run: RunDetail;
+    status: RunStatus;
+    output: TOutput | null;
+    error: StructuredTaskError | null;
+  }> {
+    const run =
+      typeof runOrId === "string"
+        ? await this.getRun(runOrId, { publicAccessToken: options?.publicAccessToken })
+        : runOrId;
+    const output =
+      run.status === "succeeded" && run.output
+        ? await hydratePayloadRef<TOutput>(run.output, this.fetchImpl, options?.signal)
+        : null;
+    return {
+      run,
+      status: run.status,
+      output,
+      error: run.error ?? null,
+    };
   }
 
   /** Deliver a JSON payload to a workflow. Use the same key on retries. */
@@ -818,6 +855,17 @@ export const runs = {
   },
   retrieve(runId: string, options?: { publicAccessToken?: string }): Promise<RunDetail> {
     return getDefaultTasksClient().retrieveRun(runId, options);
+  },
+  retrieveOutput<TOutput = unknown>(
+    runOrId: string | RunDetail,
+    options?: { publicAccessToken?: string; signal?: AbortSignal }
+  ): Promise<{
+    run: RunDetail;
+    status: RunStatus;
+    output: TOutput | null;
+    error: StructuredTaskError | null;
+  }> {
+    return getDefaultTasksClient().retrieveOutput<TOutput>(runOrId, options);
   },
   cancel(runId: string): Promise<{ runId: string; status: string }> {
     return getDefaultTasksClient().cancelRun(runId);

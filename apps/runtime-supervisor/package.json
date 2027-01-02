@@ -1,6 +1,6 @@
 {
   "name": "@flaretask/runtime-supervisor",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -21,6 +21,10 @@
     "./child-executor": {
       "types": "./dist/child-executor.d.ts",
       "default": "./dist/child-executor.js"
+    },
+    "./attempt-bootstrap": {
+      "types": "./dist/attempt-bootstrap.d.ts",
+      "default": "./dist/attempt-bootstrap.js"
     }
   },
   "scripts": {
@@ -30,7 +34,7 @@
     "prepack": "node ../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@flaretask/protocol": "0.2.1"
+    "@flaretask/protocol": "0.3.0"
   },
   "license": "MIT",
   "engines": {

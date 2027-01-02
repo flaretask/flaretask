@@ -21,7 +21,7 @@ interface DurableObjectScheduledContainer extends Container {
   ): void;
 }
 
-const BOOT_SCRIPT = `fetch(process.env.SUPERVISOR_BOOT_URL).then(r=>{if(!r.ok)throw new Error('boot '+r.status);return r.text()}).then(s=>{require('node:fs').writeFileSync('/tmp/sup.mjs',s);return import('/tmp/sup.mjs')}).catch(e=>{console.error(e);process.exit(1)})`;
+const BOOT_SCRIPT = `fetch(process.env.SUPERVISOR_BOOT_URL).then(r=>{if(!r.ok)throw new Error('boot '+r.status);return r.text()}).then(s=>{if(process.env.SUPERVISOR_SHA256&&require('node:crypto').createHash('sha256').update(s).digest('hex')!==process.env.SUPERVISOR_SHA256.toLowerCase())throw new Error('supervisor sha256 mismatch');require('node:fs').writeFileSync('/tmp/sup.mjs',s);return import('/tmp/sup.mjs')}).catch(e=>{console.error(e);process.exit(1)})`;
 const READY_TIMEOUT_MS = 25_000;
 const FORWARD_TIMEOUT_MS = 10_000;
 
@@ -147,6 +147,7 @@ export class InstanceDO {
     if (request.method === "POST" && url.pathname === "/attempt-finished") {
       const { attemptId } = await request.json() as { attemptId: string };
       const { remainingActive } = await this.updateAttempts({ kind: "finish", attemptId });
+      if (remainingActive === 0) this.notifyCapacityIdle();
       return Response.json({ remainingActive });
     }
     if (request.method === "POST" && url.pathname === "/cancel") {
@@ -165,7 +166,8 @@ export class InstanceDO {
       // completion may already have removed the same entry, so finish is idempotent.
       const result = await response.clone().json<{ terminated?: unknown }>().catch(() => null);
       if (result?.terminated === true) {
-        await this.updateAttempts({ kind: "finish", attemptId: cancel.attemptId });
+        const { remainingActive } = await this.updateAttempts({ kind: "finish", attemptId: cancel.attemptId });
+        if (remainingActive === 0) this.notifyCapacityIdle();
       }
       return response;
     }
@@ -226,7 +228,13 @@ export class InstanceDO {
       const deadline = this.useNamedImage ? input.startByMs : undefined;
       if (!container.running && deadline !== undefined && Date.now() >= deadline) throw new StartDeadlineExceeded();
       const key = payload.runtimeProfile.replaceAll("-", "_");
-      const image = this.useNamedImage ? container.images?.[key] : undefined;
+      // The built-in Node image needs no Dockerfile or registry. Only the
+      // operator can opt in, never a task or a caller supplying an image URL.
+      const managed = this.env.MANAGED_BASE_IMAGE === "cloudflare/debian-trixie" &&
+        (key === "node22_slim" || key === "node24_slim");
+      const image = this.useNamedImage
+        ? managed ? this.env.MANAGED_BASE_IMAGE : container.images?.[key]
+        : undefined;
       if (this.useNamedImage && image == null) {
         return Response.json({ accepted: false, reason: "CONTAINER_IMAGE_NOT_CONFIGURED", imageKey: key }, { status: 503 });
       }
@@ -271,6 +279,17 @@ export class InstanceDO {
     }
   }
 
+  private notifyCapacityIdle(): void {
+    if (!this.useNamedImage || !this.env.MANAGED_CAPACITY_DO) return;
+    const p = this.env.MANAGED_CAPACITY_DO
+      .getByName("application")
+      .fetch("https://capacity.internal/notify-idle", { method: "POST", body: "{}" })
+      .catch(() => {});
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(p);
+    }
+  }
+
   private async ensureReady(
     container: DurableObjectScheduledContainer,
     payload: ExecutePayload,
@@ -289,12 +308,14 @@ export class InstanceDO {
       });
       if (startByMs !== undefined && Date.now() >= startByMs) throw new StartDeadlineExceeded();
       // The binding is typed as void, but a runtime can also reject asynchronously.
+      const physicalInstance = !payload.machine || payload.machine === "io" ? "basic" : payload.machine;
       await container.start({
-        ...(this.useNamedImage ? { image, instance: "basic" } : {}),
+        ...(this.useNamedImage ? { image, instance: physicalInstance } : {}),
         enableInternet: true,
         entrypoint: ["node", "-e", BOOT_SCRIPT],
         env: {
           SUPERVISOR_BOOT_URL: bootUrl,
+          ...(this.env.SUPERVISOR_EXPECTED_SHA256 ? { SUPERVISOR_SHA256: this.env.SUPERVISOR_EXPECTED_SHA256 } : {}),
           SUPERVISOR_AUTOSTART: "1",
           SUPERVISOR_PORT: "8080",
           CACHE_DIR: "/tmp/tp-cache",

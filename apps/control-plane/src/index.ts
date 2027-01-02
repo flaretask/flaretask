@@ -23,8 +23,14 @@ import {
   type TriggerTaskRequest,
 } from "@flaretask/protocol";
 import { z } from "zod";
-import { bypassLocalRunnerAuth, type Env, type OutboxQueueMessage } from "./env.js";
-import { sha256Hex, signScopedToken, verifyScopedToken, type ScopedTokenPayload } from "./lib/auth.js";
+import { bypassLocalRunnerAuth, resolveVaultSecrets, type Env, type OutboxQueueMessage } from "./env.js";
+import {
+  sha256Hex,
+  sha256ReadableStream,
+  signScopedToken,
+  verifyScopedToken,
+  type ScopedTokenPayload,
+} from "./lib/auth.js";
 import { validateSchedules } from "./lib/cron.js";
 import {
   decryptSecretValue,
@@ -48,6 +54,84 @@ interface AuthContext {
   scopes?: string[];
 }
 
+const MAX_BUNDLE_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_ARTIFACT_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_MULTIPART_PART_BYTES = 16 * 1024 * 1024;
+const MAX_MULTIPART_TOTAL_BYTES = 512 * 1024 * 1024;
+const MAX_LOG_INGEST_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | Response> {
+  const rawLen = request.headers.get("content-length");
+  const declared = rawLen !== null ? Number(rawLen) : NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    return Response.json({ error: "PAYLOAD_TOO_LARGE", maxBytes }, { status: 413 });
+  }
+  if (!request.body) return new Uint8Array(0);
+
+  // Pre-allocate a single buffer when Content-Length is known to avoid double-buffering
+  // (chunks[] + out) near Cloudflare Worker's 128 MiB isolate memory limit!
+  if (Number.isSafeInteger(declared) && declared >= 0 && declared <= maxBytes) {
+    const out = new Uint8Array(declared);
+    const reader = request.body.getReader();
+    let offset = 0;
+    let extraChunks: Uint8Array[] | null = null;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (offset + value.byteLength > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return Response.json({ error: "PAYLOAD_TOO_LARGE", maxBytes }, { status: 413 });
+        }
+        if (!extraChunks && offset + value.byteLength <= out.byteLength) {
+          out.set(value, offset);
+        } else {
+          extraChunks ??= [out.subarray(0, offset)];
+          extraChunks.push(value);
+        }
+        offset += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (!extraChunks) {
+      return offset === out.byteLength ? out : out.slice(0, offset);
+    }
+    const merged = new Uint8Array(offset);
+    let pos = 0;
+    for (const c of extraChunks) {
+      merged.set(c, pos);
+      pos += c.byteLength;
+    }
+    return merged;
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return Response.json({ error: "PAYLOAD_TOO_LARGE", maxBytes }, { status: 413 });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 function badRequest(error: string): Response {
   return Response.json({ error }, { status: 400 });
 }
@@ -64,6 +148,10 @@ function canAccessApi(auth: AuthContext, method: string, path: string): boolean 
     return auth.scopes?.includes("runs:input:read") ?? false;
   }
   const resource = path.split("/")[2];
+  if (resource === "webhooks") {
+    const verb = method === "GET" ? "read" : "write";
+    return (auth.scopes?.includes(`webhooks:${verb}`) || auth.scopes?.includes(`releases:${verb}`)) ?? false;
+  }
   const group = resource === "schedules" ? "releases" : resource === "dlq" ? "runs" : resource;
   if (group !== "runs" && group !== "releases" && group !== "secrets") return false;
   return auth.scopes?.includes(`${group}:${method === "GET" ? "read" : "write"}`) ?? false;
@@ -98,7 +186,7 @@ export default {
 
     // 0. Health check & built-in Operations Console UI
     if (request.method === "GET" && url.pathname === "/healthz") {
-      return Response.json({ ok: true, version: "0.2.0", env: env.ENVIRONMENT });
+      return Response.json({ ok: true, version: "0.3.0", env: env.ENVIRONMENT });
     }
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/console")) {
       return new Response(renderConsoleHtml(isLocalDevelopment(url, env)), {
@@ -124,6 +212,7 @@ export default {
         exp,
         sig,
         secret: env.JWT_SIGNING_SECRET,
+        previousSecret: env.PREVIOUS_JWT_SIGNING_SECRET,
       });
       if (!ok) {
         return Response.json({ error: "INVALID_OR_EXPIRED_SIGNATURE" }, { status: 403 });
@@ -187,6 +276,9 @@ export default {
     if (request.method === "POST" && url.pathname === "/v1/artifacts/upload") {
       return handleAttemptArtifactUpload(request, env, url.origin);
     }
+    if (request.method === "POST" && url.pathname === "/v1/artifacts/upload/multipart") {
+      return handleAttemptArtifactMultipartUpload(request, env, url.origin);
+    }
 
     // 6. Attempt lifecycle callbacks & parent-child orchestration (authenticated via attemptToken JWT)
     if (request.method === "POST" && url.pathname === "/v1/attempts/trigger-child") {
@@ -224,7 +316,18 @@ export default {
       return badRequest("INVALID_RUN_ID");
     }
 
-    // 7a. Upload content-addressed release bundle to R2 (verifies SHA-256 on server!)
+    // 7a. Upload content-addressed release bundle to R2 (single PUT or memory-safe Multipart!)
+    const artifactMultipartMatch =
+      /^\/v1\/releases\/artifacts\/([a-z0-9-]+)\/([a-f0-9]{64})\/multipart$/.exec(url.pathname);
+    if (request.method === "POST" && artifactMultipartMatch) {
+      return handleReleaseArtifactMultipartUpload(
+        request,
+        env,
+        auth,
+        artifactMultipartMatch[1]!,
+        artifactMultipartMatch[2]!
+      );
+    }
     const artifactUploadMatch = /^\/v1\/releases\/artifacts\/([a-z0-9-]+)\/([a-f0-9]{64})$/.exec(
       url.pathname
     );
@@ -264,6 +367,9 @@ export default {
     if (request.method === "GET" && url.pathname === "/v1/secrets") {
       return handleListSecrets(env, auth);
     }
+    if (request.method === "POST" && url.pathname === "/v1/secrets/reencrypt") {
+      return handleReencryptSecrets(env, auth);
+    }
     const secretMatch = /^\/v1\/secrets\/([A-Za-z_][A-Za-z0-9_]*)$/.exec(url.pathname);
     if (secretMatch && (request.method === "PUT" || request.method === "DELETE")) {
       return request.method === "PUT"
@@ -271,7 +377,7 @@ export default {
         : handleDeleteSecret(env, auth, secretMatch[1]!);
     }
 
-    // 7e. Dead Letter Queue (DLQ)
+    // 7e. Dead Letter Queue (DLQ) & Failure Alert Webhooks
     if (request.method === "GET" && url.pathname === "/v1/dlq") {
       const { results } = await env.CATALOG_DB.prepare(
         `SELECT * FROM dlq_entries WHERE project_id = ? AND environment = ? ORDER BY failed_at_ms DESC LIMIT 100`
@@ -279,6 +385,14 @@ export default {
         .bind(auth.projectId, auth.environment)
         .all();
       return Response.json({ entries: results });
+    }
+    if (url.pathname === "/v1/webhooks") {
+      if (request.method === "GET") return handleListWebhooks(env, auth);
+      if (request.method === "PUT" || request.method === "POST") return handleUpsertWebhook(request, url, env, auth);
+    }
+    const webhookDeleteMatch = /^\/v1\/webhooks\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+    if (request.method === "DELETE" && webhookDeleteMatch) {
+      return handleDeleteWebhook(env, auth, webhookDeleteMatch[1]!);
     }
 
     // 7f. Development-only deterministic Alarm trigger & R2 cleanup helper for test teardown
@@ -330,7 +444,17 @@ export default {
       const runId = decodeURIComponent(runRoute[1]!);
       const action = runRoute[2];
       if (request.method === "GET" && action === "wait") {
-        return waitForRunTerminal(env, auth.projectId, auth.environment, runId, url.searchParams.get("timeoutSec"));
+        return waitForRunTerminal(
+          env,
+          auth.projectId,
+          auth.environment,
+          runId,
+          url.searchParams.get("timeoutSec"),
+          undefined,
+          auth,
+          url.origin,
+          request.signal
+        );
       }
       if (request.method === "POST" && action === "replay") {
         return handleReplayRun(request, runId, env, auth, url.origin);
@@ -364,14 +488,28 @@ export default {
         });
       }
       if (request.method === "GET" && (!action || action === "logs" || action === "artifacts")) {
-        // R2 prefixes are shared across environments. Verify ownership in the authoritative scheduler first.
+        // R2 prefixes are shared across environments. Verify ownership in the authoritative scheduler first,
+        // falling back to the D1 read index if hot DO SQLite retention has already archived the run.
         const diagnostics = !action && !auth.readOnlyRunId && url.searchParams.get("diagnostics") === "1";
         const run = await sched.fetch(`https://scheduler.internal/runs/${encodeURIComponent(runId)}${diagnostics ? "?diagnostics" : ""}`);
-        if (!run.ok || !action) return run;
-        await run.body?.cancel();
-        return action === "logs"
-          ? handleGetRunLogs(runId, env, auth)
-          : handleListRunArtifacts(runId, env, auth, url.origin);
+        if (run.ok) {
+          if (!action) return run;
+          await run.body?.cancel();
+          return action === "logs"
+            ? handleGetRunLogs(runId, url, env, auth)
+            : handleListRunArtifacts(runId, env, auth, url.origin);
+        }
+        if (run.status === 404) {
+          const archived = await lookupArchivedRunDetail(runId, env, auth, url.origin);
+          if (archived) {
+            await run.body?.cancel();
+            if (!action) return Response.json(archived);
+            return action === "logs"
+              ? handleGetRunLogs(runId, url, env, auth)
+              : handleListRunArtifacts(runId, env, auth, url.origin);
+          }
+        }
+        return run;
       }
     }
 
@@ -395,13 +533,16 @@ export default {
         await env.CATALOG_DB.prepare(
           `INSERT INTO run_read_index (
             run_id, tenant_id, project_id, environment, task_id, release_id, pool,
-            queue_name, tags_json, scheduled_for_ms,
+            queue_name, concurrency_key, parent_run_id, output_ref_json, tags_json, scheduled_for_ms,
             status, attempt_count, error_code, error_message, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(run_id) DO UPDATE SET
             status = excluded.status,
             attempt_count = excluded.attempt_count,
             queue_name = COALESCE(excluded.queue_name, run_read_index.queue_name),
+            concurrency_key = COALESCE(excluded.concurrency_key, run_read_index.concurrency_key),
+            parent_run_id = COALESCE(excluded.parent_run_id, run_read_index.parent_run_id),
+            output_ref_json = COALESCE(excluded.output_ref_json, run_read_index.output_ref_json),
             tags_json = CASE WHEN excluded.tags_json != '[]' THEN excluded.tags_json ELSE run_read_index.tags_json END,
             scheduled_for_ms = COALESCE(excluded.scheduled_for_ms, run_read_index.scheduled_for_ms),
             error_code = excluded.error_code,
@@ -423,6 +564,9 @@ export default {
             evt.releaseId,
             evt.pool,
             evt.queueName ?? null,
+            evt.concurrencyKey ?? null,
+            evt.parentRunId ?? null,
+            evt.outputRefJson ?? null,
             JSON.stringify(evt.tags ?? []),
             evt.scheduledForMs ?? null,
             evt.status,
@@ -452,6 +596,14 @@ export default {
               evt.timestampMs
             )
             .run();
+        }
+        if (
+          evt.eventType === "run.dlq" ||
+          evt.eventType === "run.failed" ||
+          evt.eventType === "run.succeeded" ||
+          evt.eventType === "run.cancelled"
+        ) {
+          await deliverAlertWebhooks(evt, env);
         }
         message.ack();
       } catch {
@@ -557,30 +709,32 @@ async function waitForRunTerminal(
   environment: string,
   runId: string,
   timeoutSecRaw: string | null,
-  parentRunId?: string
+  parentRunId?: string,
+  auth?: AuthContext,
+  origin?: string,
+  signal?: AbortSignal
 ): Promise<Response> {
   if (!validRunId(runId)) return badRequest("INVALID_RUN_ID");
   const requestedTimeout = Number(timeoutSecRaw ?? "20");
   if (!Number.isFinite(requestedTimeout) || requestedTimeout <= 0) return badRequest("INVALID_TIMEOUT");
   const parsed = parseRunId(runId);
   const schedStub = getSchedulerStub(env, projectId, environment, parsed.shardId);
-  const timeoutSec = Math.min(25, Math.max(1, requestedTimeout));
-  const deadline = Date.now() + timeoutSec * 1_000;
+  const timeoutMs = Math.round(Math.min(25, Math.max(0.05, requestedTimeout)) * 1_000);
+  const qs = new URLSearchParams({ timeoutMs: String(timeoutMs) });
+  if (parentRunId) qs.set("parentRunId", parentRunId);
 
-  while (true) {
-    const res = await schedStub.fetch(
-      `https://scheduler.internal/runs/${encodeURIComponent(runId)}`
-    );
-    if (!res.ok) return res;
-    const detail = (await res.json()) as RunDetail;
-    if (parentRunId && detail.parentRunId !== parentRunId) {
-      return Response.json({ error: "CHILD_RUN_NOT_FOUND" }, { status: 404 });
+  const res = await schedStub.fetch(
+    `https://scheduler.internal/runs/${encodeURIComponent(runId)}/wait?${qs.toString()}`,
+    signal ? { signal } : undefined
+  );
+  if (res.status === 404 && !parentRunId && auth) {
+    const archived = await lookupArchivedRunDetail(runId, env, auth, origin);
+    if (archived) {
+      await res.body?.cancel();
+      return Response.json(archived);
     }
-    if (isTerminalRunStatus(detail.status) || Date.now() >= deadline) {
-      return Response.json(detail);
-    }
-    await new Promise((r) => setTimeout(r, 150));
   }
+  return res;
 }
 
 async function hasActiveLease(env: Env, claims: ScopedTokenPayload): Promise<boolean> {
@@ -600,7 +754,7 @@ async function handleAttemptTriggerChild(
 ): Promise<Response> {
   const bearer = extractBearer(request);
   if (!bearer) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET);
+  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
   if (!claims || claims.scope !== "attempt:exec" || !claims.attemptId || !claims.leaseId) {
     return Response.json({ error: "Invalid attempt token" }, { status: 403 });
   }
@@ -644,14 +798,24 @@ async function handleAttemptWaitChild(
 ): Promise<Response> {
   const bearer = extractBearer(request);
   if (!bearer) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET);
+  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
   if (!claims || claims.scope !== "attempt:exec" || !claims.attemptId || !claims.leaseId) {
     return Response.json({ error: "Invalid attempt token" }, { status: 403 });
   }
   if (!(await hasActiveLease(env, claims))) {
     return Response.json({ error: "LEASE_EXPIRED_OR_CANCELLED" }, { status: 409 });
   }
-  return waitForRunTerminal(env, claims.projectId, claims.environment, childRunId, timeoutSecRaw, claims.runId);
+  return waitForRunTerminal(
+    env,
+    claims.projectId,
+    claims.environment,
+    childRunId,
+    timeoutSecRaw,
+    claims.runId,
+    undefined,
+    undefined,
+    request.signal
+  );
 }
 
 async function handleReleaseArtifactUpload(
@@ -661,7 +825,8 @@ async function handleReleaseArtifactUpload(
   kind: string,
   expectedSha256: string
 ): Promise<Response> {
-  const bytes = new Uint8Array(await request.arrayBuffer());
+  const bytes = await readBoundedBytes(request, MAX_BUNDLE_UPLOAD_BYTES);
+  if (bytes instanceof Response) return bytes;
   const actualSha = await sha256Hex(bytes);
   if (actualSha !== expectedSha256) {
     return Response.json(
@@ -674,6 +839,79 @@ async function handleReleaseArtifactUpload(
     httpMetadata: { contentType: "application/gzip" },
   });
   return Response.json({ r2Key, sha256: actualSha, sizeBytes: bytes.byteLength }, { status: 201 });
+}
+
+const MultipartCompleteSchema = z.object({
+  parts: z.array(
+    z.object({
+      partNumber: z.number().int().min(1).max(10_000),
+      etag: z.string().min(1),
+    })
+  ).min(1),
+});
+
+async function handleReleaseArtifactMultipartUpload(
+  request: Request,
+  env: Env,
+  auth: AuthContext,
+  kind: string,
+  expectedSha256: string
+): Promise<Response> {
+  const url = new URL(request.url);
+  const action = url.searchParams.get("action") ?? "";
+  const r2Key = `tenants/${auth.tenantId}/projects/${auth.projectId}/bundles/${kind}/${expectedSha256}.tar.gz`;
+
+  if (action === "start") {
+    const mpu = await env.ARTIFACTS_BUCKET.createMultipartUpload(r2Key, {
+      httpMetadata: { contentType: "application/gzip" },
+    });
+    return Response.json({ uploadId: mpu.uploadId, r2Key }, { status: 201 });
+  }
+
+  const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
+  if (!uploadId) return badRequest("MISSING_UPLOAD_ID");
+  const mpu = env.ARTIFACTS_BUCKET.resumeMultipartUpload(r2Key, uploadId);
+
+  if (action === "abort") {
+    await mpu.abort().catch(() => {});
+    return Response.json({ aborted: true });
+  }
+
+  if (action === "part") {
+    const partNumber = Number(url.searchParams.get("partNumber") ?? "0");
+    if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      return badRequest("INVALID_PART_NUMBER");
+    }
+    const bytes = await readBoundedBytes(request, MAX_MULTIPART_PART_BYTES);
+    if (bytes instanceof Response) return bytes;
+    const part = await mpu.uploadPart(partNumber, bytes);
+    return Response.json({ partNumber: part.partNumber, etag: part.etag });
+  }
+
+  if (action === "complete") {
+    const parsed = MultipartCompleteSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return badRequest("INVALID_MULTIPART_COMPLETE");
+    await mpu.complete(parsed.data.parts);
+    const obj = await env.ARTIFACTS_BUCKET.get(r2Key);
+    if (!obj?.body) {
+      return Response.json({ error: "ARTIFACT_NOT_FOUND" }, { status: 500 });
+    }
+    if (obj.size > MAX_MULTIPART_TOTAL_BYTES) {
+      await env.ARTIFACTS_BUCKET.delete(r2Key).catch(() => {});
+      return Response.json({ error: "PAYLOAD_TOO_LARGE", maxBytes: MAX_MULTIPART_TOTAL_BYTES }, { status: 413 });
+    }
+    const { sha256: actualSha, sizeBytes } = await sha256ReadableStream(obj.body, MAX_MULTIPART_TOTAL_BYTES);
+    if (actualSha !== expectedSha256) {
+      await env.ARTIFACTS_BUCKET.delete(r2Key).catch(() => {});
+      return Response.json(
+        { error: "SHA256_MISMATCH", expected: expectedSha256, actual: actualSha },
+        { status: 400 }
+      );
+    }
+    return Response.json({ r2Key, sha256: actualSha, sizeBytes }, { status: 201 });
+  }
+
+  return badRequest("INVALID_MULTIPART_ACTION");
 }
 
 async function handleListReleases(
@@ -953,7 +1191,8 @@ async function handlePutSecret(
   }).safeParse(await request.json().catch(() => null));
   if (!parsed.success) return badRequest("INVALID_SECRET");
   const body = parsed.data;
-  const { ciphertextB64, ivB64 } = await encryptSecretValue(body.value, env.JWT_SIGNING_SECRET);
+  const { primary } = resolveVaultSecrets(env);
+  const { ciphertextB64, ivB64 } = await encryptSecretValue(body.value, primary);
   const now = Date.now();
   await env.CATALOG_DB.prepare(
     `INSERT INTO encrypted_secrets (
@@ -988,6 +1227,30 @@ async function handleDeleteSecret(env: Env, auth: AuthContext, name: string): Pr
   return Response.json({ name, deleted: true });
 }
 
+async function handleReencryptSecrets(env: Env, auth: AuthContext): Promise<Response> {
+  const { primary, previous } = resolveVaultSecrets(env);
+  const { results } = await env.CATALOG_DB.prepare(
+    `SELECT secret_id, name, ciphertext_b64, iv_b64 FROM encrypted_secrets
+     WHERE project_id = ? AND environment = ?`
+  )
+    .bind(auth.projectId, auth.environment)
+    .all<{ secret_id: string; name: string; ciphertext_b64: string; iv_b64: string }>();
+
+  const now = Date.now();
+  let rotated = 0;
+  for (const row of results) {
+    const plaintext = await decryptSecretValue(row.ciphertext_b64, row.iv_b64, primary, previous);
+    const { ciphertextB64, ivB64 } = await encryptSecretValue(plaintext, primary);
+    await env.CATALOG_DB.prepare(
+      `UPDATE encrypted_secrets SET ciphertext_b64 = ?, iv_b64 = ?, updated_at_ms = ? WHERE secret_id = ?`
+    )
+      .bind(ciphertextB64, ivB64, now, row.secret_id)
+      .run();
+    rotated++;
+  }
+  return Response.json({ rotated });
+}
+
 async function loadDecryptedSecretsForPool(
   env: Env,
   auth: AuthContext,
@@ -996,6 +1259,7 @@ async function loadDecryptedSecretsForPool(
   // Hard security rule: NEVER send stored server secrets to a `dev:*` developer laptop runner!
   if (pool.startsWith("dev:")) return {};
 
+  const { primary, previous } = resolveVaultSecrets(env);
   const { results } = await env.CATALOG_DB.prepare(
     `SELECT name, ciphertext_b64, iv_b64, allowed_pool_ids_json FROM encrypted_secrets
      WHERE project_id = ? AND environment = ?`
@@ -1017,7 +1281,8 @@ async function loadDecryptedSecretsForPool(
     out[row.name] = await decryptSecretValue(
       row.ciphertext_b64,
       row.iv_b64,
-      env.JWT_SIGNING_SECRET
+      primary,
+      previous
     );
   }
   return out;
@@ -1110,7 +1375,7 @@ async function enqueueTaskCore(
   }
 
   const targetPool = req.poolOverride ?? taskEntry.pool;
-  if (targetPool !== "cloudflare" && !bypassLocalRunnerAuth(env)) {
+  if (targetPool !== "cloudflare" && targetPool !== "worker" && !bypassLocalRunnerAuth(env)) {
     const dev = targetPool.startsWith("dev:");
     const allowed = await env.CATALOG_DB.prepare(
       `SELECT 1 FROM resource_pools
@@ -1171,8 +1436,43 @@ async function enqueueTaskCore(
 
   const idempotencyKey = req.idempotencyKey ?? createPrefixedId("idem");
   // Keep parent registration, completion and wakeup on one SQLite shard.
-  // Only a lease verified by the gateway can choose its parent's shard.
-  const shardId = workflowParent ? parseRunId(workflowParent.runId).shardId : selectShard(idempotencyKey, shardCount);
+  // For multi-shard environments, co-locate runs sharing a named queue or concurrencyKey
+  // on the same shard so concurrency limits remain strictly serialized globally.
+  const shardPartitionKey = queueName
+    ? `queue:${queueName}`
+    : req.concurrencyKey
+      ? `ckey:${req.concurrencyKey}`
+      : idempotencyKey;
+  let shardId = workflowParent
+    ? parseRunId(workflowParent.runId).shardId
+    : selectShard(shardPartitionKey, shardCount);
+
+  // When scheduler_shard_count > 1 and the caller supplied an explicit idempotencyKey,
+  // check the cross-shard idempotency ledger so requests with different queueOverride/concurrencyKey
+  // cannot split-brain onto two separate shards.
+  if (shardCount > 1 && req.idempotencyKey) {
+    const ledgerNow = Date.now();
+    const ledgerRow = await env.CATALOG_DB.prepare(
+      `SELECT run_id, task_id, input_hash FROM shard_idempotency_keys
+       WHERE project_id = ? AND environment = ? AND idempotency_key = ? AND expires_at_ms > ?`
+    )
+      .bind(auth.projectId, auth.environment, req.idempotencyKey, ledgerNow)
+      .first<{ run_id: string; task_id: string; input_hash: string }>()
+      .catch(() => null);
+    if (ledgerRow) {
+      if (ledgerRow.task_id !== taskEntry.id || ledgerRow.input_hash !== inputHash) {
+        return Response.json(
+          {
+            error: "IDEMPOTENCY_CONFLICT",
+            message: "Idempotency key already used with different taskId or input payload",
+            existingRunId: ledgerRow.run_id,
+          },
+          { status: 409 }
+        );
+      }
+      shardId = parseRunId(ledgerRow.run_id).shardId;
+    }
+  }
   const tags = req.tags ?? [];
 
   const schedStub = getSchedulerStub(env, auth.projectId, auth.environment, shardId);
@@ -1193,6 +1493,8 @@ async function enqueueTaskCore(
       releaseReady,
       pool: targetPool,
       runtimeProfile: taskEntry.runtime,
+      machinePreset: taskEntry.machine,
+      requiredCaps: taskEntry.requiredCaps,
       queueName,
       queueConcurrencyLimit,
       concurrencyKey: req.concurrencyKey ?? null,
@@ -1236,11 +1538,31 @@ async function enqueueTaskCore(
   // Immediate read-your-writes projection for newly created runs (Outbox -> Queue remains authoritative for all updates)
   if (!enqueueBody.deduplicated) {
     const now = enqueueBody.createdAtMs ?? Date.now();
+    if (shardCount > 1 && req.idempotencyKey) {
+      const ttlSec = req.idempotencyKeyTtlSec ?? 7 * 86_400;
+      await env.CATALOG_DB.prepare(
+        `INSERT OR REPLACE INTO shard_idempotency_keys (
+          project_id, environment, idempotency_key, run_id, task_id, input_hash, expires_at_ms, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          auth.projectId,
+          auth.environment,
+          req.idempotencyKey,
+          enqueueBody.runId,
+          taskEntry.id,
+          inputHash,
+          now + ttlSec * 1_000,
+          now
+        )
+        .run()
+        .catch(() => {});
+    }
     await env.CATALOG_DB.prepare(
       `INSERT OR IGNORE INTO run_read_index (
         run_id, tenant_id, project_id, environment, task_id, release_id, pool,
-        queue_name, tags_json, scheduled_for_ms, status, attempt_count, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        queue_name, concurrency_key, parent_run_id, tags_json, scheduled_for_ms, status, attempt_count, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
     )
       .bind(
         enqueueBody.runId,
@@ -1251,6 +1573,8 @@ async function enqueueTaskCore(
         manifest.releaseId,
         targetPool,
         queueName,
+        req.concurrencyKey ?? null,
+        req.parentRunId ?? null,
         JSON.stringify(tags),
         scheduledForMs,
         enqueueBody.status ?? "queued",
@@ -1418,6 +1742,90 @@ async function handleReplayRun(
   );
 }
 
+async function handleAttemptArtifactMultipartUpload(
+  request: Request,
+  env: Env,
+  origin: string
+): Promise<Response> {
+  const bearer = extractBearer(request);
+  if (!bearer) return Response.json({ error: "Unauthorized" }, { status: 401 });
+  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
+  if (!claims || claims.scope !== "attempt:exec" || !claims.attemptId || !claims.leaseId) {
+    return Response.json({ error: "Invalid attempt token" }, { status: 403 });
+  }
+  if (!(await hasActiveLease(env, claims))) {
+    return Response.json({ error: "LEASE_EXPIRED_OR_CANCELLED" }, { status: 409 });
+  }
+
+  const url = new URL(request.url);
+  const action = url.searchParams.get("action") ?? "";
+  const rawName = url.searchParams.get("name") ?? "artifact.bin";
+  const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const contentType = request.headers.get("content-type") ?? "application/octet-stream";
+  const r2Key = `tenants/${claims.tenantId}/projects/${claims.projectId}/runs/${claims.runId}/attempts/${claims.attemptId}/${safeName}`;
+
+  if (action === "start") {
+    const mpu = await env.ARTIFACTS_BUCKET.createMultipartUpload(r2Key, {
+      httpMetadata: { contentType },
+      customMetadata: { name: safeName, attemptId: claims.attemptId },
+    });
+    return Response.json({ uploadId: mpu.uploadId, r2Key }, { status: 201 });
+  }
+
+  const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
+  if (!uploadId) return badRequest("MISSING_UPLOAD_ID");
+  const mpu = env.ARTIFACTS_BUCKET.resumeMultipartUpload(r2Key, uploadId);
+
+  if (action === "abort") {
+    await mpu.abort().catch(() => {});
+    return Response.json({ aborted: true });
+  }
+
+  if (action === "part") {
+    const partNumber = Number(url.searchParams.get("partNumber") ?? "0");
+    if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      return badRequest("INVALID_PART_NUMBER");
+    }
+    const bytes = await readBoundedBytes(request, MAX_MULTIPART_PART_BYTES);
+    if (bytes instanceof Response) return bytes;
+    const part = await mpu.uploadPart(partNumber, bytes);
+    return Response.json({ partNumber: part.partNumber, etag: part.etag });
+  }
+
+  if (action === "complete") {
+    const parsed = MultipartCompleteSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return badRequest("INVALID_MULTIPART_COMPLETE");
+    await mpu.complete(parsed.data.parts);
+    const obj = await env.ARTIFACTS_BUCKET.get(r2Key);
+    if (!obj?.body) return Response.json({ error: "ARTIFACT_NOT_FOUND" }, { status: 500 });
+    if (obj.size > MAX_MULTIPART_TOTAL_BYTES) {
+      await env.ARTIFACTS_BUCKET.delete(r2Key).catch(() => {});
+      return Response.json({ error: "PAYLOAD_TOO_LARGE", maxBytes: MAX_MULTIPART_TOTAL_BYTES }, { status: 413 });
+    }
+    const { sha256, sizeBytes } = await sha256ReadableStream(obj.body, MAX_MULTIPART_TOTAL_BYTES);
+    const downloadUrl = await signR2DownloadUrl({
+      baseUrl: env.CONTROL_PLANE_CALLBACK_URL ?? origin,
+      r2Key,
+      ttlSec: 3600,
+      secret: env.JWT_SIGNING_SECRET,
+    });
+    return Response.json(
+      {
+        id: `art_${claims.attemptId}_${safeName}`,
+        name: safeName,
+        r2Key,
+        sha256,
+        sizeBytes,
+        contentType: obj.httpMetadata?.contentType ?? contentType,
+        downloadUrl,
+      },
+      { status: 201 }
+    );
+  }
+
+  return badRequest("INVALID_MULTIPART_ACTION");
+}
+
 async function handleAttemptArtifactUpload(
   request: Request,
   env: Env,
@@ -1425,7 +1833,7 @@ async function handleAttemptArtifactUpload(
 ): Promise<Response> {
   const bearer = extractBearer(request);
   if (!bearer) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET);
+  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
   if (!claims || claims.scope !== "attempt:exec" || !claims.attemptId || !claims.leaseId) {
     return Response.json({ error: "Invalid attempt token" }, { status: 403 });
   }
@@ -1438,7 +1846,8 @@ async function handleAttemptArtifactUpload(
   const rawName = url.searchParams.get("name") ?? "artifact.bin";
   const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, "_");
   const contentType = request.headers.get("content-type") ?? "application/octet-stream";
-  const bytes = new Uint8Array(await request.arrayBuffer());
+  const bytes = await readBoundedBytes(request, MAX_ARTIFACT_UPLOAD_BYTES);
+  if (bytes instanceof Response) return bytes;
   const sha256 = await sha256Hex(bytes);
 
   const r2Key = `tenants/${claims.tenantId}/projects/${claims.projectId}/runs/${claims.runId}/attempts/${claims.attemptId}/${safeName}`;
@@ -1498,30 +1907,474 @@ async function handleListRunArtifacts(
   return Response.json({ runId, artifacts });
 }
 
+async function lookupArchivedRunDetail(
+  runId: string,
+  env: Env,
+  auth: AuthContext,
+  origin?: string
+): Promise<(RunDetail & { archived: true }) | null> {
+  const row = await env.CATALOG_DB.prepare(
+    `SELECT * FROM run_read_index
+     WHERE run_id = ? AND tenant_id = ? AND project_id = ? AND environment = ?`
+  )
+    .bind(runId, auth.tenantId, auth.projectId, auth.environment)
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+
+  let tags: string[] = [];
+  if (typeof row.tags_json === "string") {
+    try {
+      const parsed = JSON.parse(row.tags_json);
+      if (Array.isArray(parsed)) tags = parsed.filter((v): v is string => typeof v === "string");
+    } catch {
+      tags = [];
+    }
+  }
+  const status = String(row.status) as RunStatus;
+  const error =
+    row.error_code || row.error_message
+      ? {
+          code: String(row.error_code ?? "TASK_FAILED"),
+          message: String(row.error_message ?? ""),
+          retryable: false,
+        }
+      : null;
+
+  let output: PayloadRef | null = null;
+  if (typeof row.output_ref_json === "string" && row.output_ref_json) {
+    try {
+      const parsedOut = PayloadRefSchema.safeParse(JSON.parse(row.output_ref_json));
+      if (parsedOut.success) {
+        output = parsedOut.data;
+        const baseUrl = env.CONTROL_PLANE_CALLBACK_URL ?? origin;
+        if (output.kind === "r2" && baseUrl) {
+          output = {
+            ...output,
+            presignedGetUrl: await signR2DownloadUrl({
+              baseUrl,
+              r2Key: output.r2Key,
+              ttlSec: 600,
+              secret: env.JWT_SIGNING_SECRET,
+            }),
+          };
+        }
+      }
+    } catch {
+      output = null;
+    }
+  }
+
+  return {
+    archived: true,
+    runId: String(row.run_id),
+    projectId: String(row.project_id),
+    environment: String(row.environment),
+    taskId: String(row.task_id),
+    releaseId: String(row.release_id),
+    status,
+    attemptCount: Number(row.attempt_count ?? 1),
+    maxAttempts: Math.max(1, Number(row.attempt_count ?? 1)),
+    pool: String(row.pool),
+    queueName: typeof row.queue_name === "string" ? row.queue_name : null,
+    concurrencyKey: typeof row.concurrency_key === "string" ? row.concurrency_key : null,
+    tags,
+    parentRunId: typeof row.parent_run_id === "string" ? row.parent_run_id : null,
+    createdAtMs: Number(row.created_at_ms ?? 0),
+    updatedAtMs: Number(row.updated_at_ms ?? 0),
+    scheduledForMs: typeof row.scheduled_for_ms === "number" ? row.scheduled_for_ms : null,
+    output,
+    error,
+  };
+}
+
+const MAX_LOG_CHUNKS = 2_500;
+const LOG_FETCH_CONCURRENCY = 16;
+
+function extractLogChunkTimestamp(key: string, uploaded: Date): number {
+  const m = /\/(\d{10,16})-[a-zA-Z0-9-]+\.ndjson$/.exec(key);
+  if (m) {
+    const n = Number(m[1]);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  return uploaded.getTime();
+}
+
+interface LogCursorState {
+  ts: number;
+  keysAtTs: string[];
+}
+
+function decodeLogCursor(raw: string | null): LogCursorState | null | "invalid" {
+  if (!raw) return null;
+  try {
+    const json = JSON.parse(atob(raw.replace(/-/g, "+").replace(/_/g, "/"))) as unknown;
+    if (
+      json &&
+      typeof json === "object" &&
+      typeof (json as LogCursorState).ts === "number" &&
+      Number.isFinite((json as LogCursorState).ts) &&
+      Array.isArray((json as LogCursorState).keysAtTs) &&
+      (json as LogCursorState).keysAtTs.every((k) => typeof k === "string")
+    ) {
+      return json as LogCursorState;
+    }
+    return "invalid";
+  } catch {
+    return "invalid";
+  }
+}
+
+function encodeLogCursor(state: LogCursorState): string {
+  return btoa(JSON.stringify(state)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
 async function handleGetRunLogs(
   runId: string,
+  url: URL,
   env: Env,
   auth: AuthContext
 ): Promise<Response> {
-  const prefix = `tenants/${auth.tenantId}/projects/${auth.projectId}/logs/${runId}/`;
-  const listed = await env.ARTIFACTS_BUCKET.list({ prefix, limit: 50 });
-  const entries: unknown[] = [];
+  const cursorState = decodeLogCursor(url.searchParams.get("cursor"));
+  if (cursorState === "invalid") return badRequest("INVALID_LOG_CURSOR");
 
-  for (const objMeta of listed.objects) {
-    const obj = await env.ARTIFACTS_BUCKET.get(objMeta.key);
-    if (!obj) continue;
-    const text = await obj.text();
-    for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        entries.push(JSON.parse(trimmed));
-      } catch {
-        entries.push({ message: trimmed });
+  const prefix = `tenants/${auth.tenantId}/projects/${auth.projectId}/logs/${runId}/`;
+  const allObjects: R2Object[] = [];
+  let listCursor: string | undefined;
+  let truncated = false;
+
+  do {
+    const batchLimit = Math.min(500, MAX_LOG_CHUNKS - allObjects.length);
+    const listed = await env.ARTIFACTS_BUCKET.list({ prefix, cursor: listCursor, limit: batchLimit });
+    allObjects.push(...listed.objects);
+    if (listed.truncated) {
+      if (allObjects.length >= MAX_LOG_CHUNKS) {
+        truncated = true;
+        break;
+      }
+      listCursor = listed.cursor;
+    } else {
+      listCursor = undefined;
+    }
+  } while (listCursor);
+
+  let maxTs = cursorState?.ts ?? -1;
+  let keysAtMaxTs = new Set<string>(cursorState?.keysAtTs ?? []);
+  const seenAtCursorTs = new Set<string>(cursorState?.keysAtTs ?? []);
+
+  const toFetch: R2Object[] = [];
+  for (const objMeta of allObjects) {
+    const objTs = extractLogChunkTimestamp(objMeta.key, objMeta.uploaded);
+    if (cursorState) {
+      if (objTs < cursorState.ts) continue;
+      if (objTs === cursorState.ts && seenAtCursorTs.has(objMeta.key)) continue;
+    }
+    toFetch.push(objMeta);
+    if (objTs > maxTs) {
+      maxTs = objTs;
+      keysAtMaxTs = new Set([objMeta.key]);
+    } else if (objTs === maxTs) {
+      keysAtMaxTs.add(objMeta.key);
+    }
+  }
+
+  const entries: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < toFetch.length; i += LOG_FETCH_CONCURRENCY) {
+    const batch = toFetch.slice(i, i + LOG_FETCH_CONCURRENCY);
+    const texts = await Promise.all(
+      batch.map(async (objMeta) => {
+        const obj = await env.ARTIFACTS_BUCKET.get(objMeta.key);
+        return obj ? obj.text() : null;
+      })
+    );
+    for (const text of texts) {
+      if (!text) continue;
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          entries.push(
+            parsed && typeof parsed === "object"
+              ? (parsed as Record<string, unknown>)
+              : { message: trimmed }
+          );
+        } catch {
+          entries.push({ message: trimmed });
+        }
       }
     }
   }
-  return Response.json({ runId, chunks: listed.objects.length, entries });
+
+  entries.sort((a, b) => {
+    const ta = typeof a.ts === "number" ? a.ts : 0;
+    const tb = typeof b.ts === "number" ? b.ts : 0;
+    return ta - tb;
+  });
+
+  const nextCursor =
+    maxTs >= 0 ? encodeLogCursor({ ts: maxTs, keysAtTs: [...keysAtMaxTs].slice(0, 64) }) : null;
+
+  return Response.json({
+    runId,
+    chunks: allObjects.length,
+    fetchedChunks: toFetch.length,
+    truncated,
+    nextCursor,
+    entries,
+  });
+}
+
+const WebhookEventSchema = z.enum(["run.dlq", "run.failed", "run.succeeded", "run.cancelled"]);
+const UpsertWebhookSchema = z.object({
+  url: z.string().url().max(2048),
+  secret: z.string().min(8).max(512).optional(),
+  events: z.array(WebhookEventSchema).min(1).max(4).default(["run.dlq"]),
+  enabled: z.boolean().default(true),
+});
+
+function isAllowedWebhookTarget(rawUrl: string, allowLocalHttp: boolean): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+    if (isLoopback) return allowLocalHttp && (parsed.protocol === "http:" || parsed.protocol === "https:");
+    if (parsed.protocol !== "https:") return false;
+    // Block cloud metadata & RFC1918 private IPs in non-loopback targets
+    if (
+      host === "169.254.169.254" ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      /^172\.(?:1[6-9]|2\d|3[01])\./.test(host) ||
+      host.endsWith(".internal")
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function handleListWebhooks(env: Env, auth: AuthContext): Promise<Response> {
+  const { results } = await env.CATALOG_DB.prepare(
+    `SELECT webhook_id, url, events_json, secret_ciphertext_b64, enabled, created_at_ms, updated_at_ms
+     FROM alert_webhooks
+     WHERE project_id = ? AND environment = ?
+     ORDER BY created_at_ms ASC`
+  )
+    .bind(auth.projectId, auth.environment)
+    .all<{
+      webhook_id: string;
+      url: string;
+      events_json: string;
+      secret_ciphertext_b64: string | null;
+      enabled: number;
+      created_at_ms: number;
+      updated_at_ms: number;
+    }>();
+
+  return Response.json({
+    webhooks: results.map((r) => ({
+      webhookId: r.webhook_id,
+      url: r.url,
+      events: JSON.parse(r.events_json) as string[],
+      hasSecret: Boolean(r.secret_ciphertext_b64),
+      enabled: r.enabled !== 0,
+      createdAtMs: r.created_at_ms,
+      updatedAtMs: r.updated_at_ms,
+    })),
+  });
+}
+
+async function handleUpsertWebhook(
+  request: Request,
+  requestUrl: URL,
+  env: Env,
+  auth: AuthContext
+): Promise<Response> {
+  const parsed = UpsertWebhookSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return badRequest("INVALID_WEBHOOK");
+  const allowLocal = env.ENVIRONMENT === "development" && isLocalDevelopment(requestUrl, env);
+  if (!isAllowedWebhookTarget(parsed.data.url, allowLocal)) {
+    return badRequest("UNSAFE_WEBHOOK_URL");
+  }
+
+  let ciphertextB64: string | null = null;
+  let ivB64: string | null = null;
+  if (parsed.data.secret) {
+    const { primary } = resolveVaultSecrets(env);
+    const enc = await encryptSecretValue(parsed.data.secret, primary);
+    ciphertextB64 = enc.ciphertextB64;
+    ivB64 = enc.ivB64;
+  }
+
+  const now = Date.now();
+  const webhookId = createPrefixedId("whk");
+  await env.CATALOG_DB.prepare(
+    `INSERT INTO alert_webhooks (
+      webhook_id, project_id, environment, url, events_json,
+      secret_ciphertext_b64, secret_iv_b64, enabled, created_at_ms, updated_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, environment, url) DO UPDATE SET
+      events_json = excluded.events_json,
+      secret_ciphertext_b64 = COALESCE(excluded.secret_ciphertext_b64, alert_webhooks.secret_ciphertext_b64),
+      secret_iv_b64 = COALESCE(excluded.secret_iv_b64, alert_webhooks.secret_iv_b64),
+      enabled = excluded.enabled,
+      updated_at_ms = excluded.updated_at_ms`
+  )
+    .bind(
+      webhookId,
+      auth.projectId,
+      auth.environment,
+      parsed.data.url,
+      JSON.stringify([...new Set(parsed.data.events)]),
+      ciphertextB64,
+      ivB64,
+      parsed.data.enabled ? 1 : 0,
+      now,
+      now
+    )
+    .run();
+
+  const saved = await env.CATALOG_DB.prepare(
+    `SELECT webhook_id, url, events_json, secret_ciphertext_b64, enabled
+     FROM alert_webhooks WHERE project_id = ? AND environment = ? AND url = ?`
+  )
+    .bind(auth.projectId, auth.environment, parsed.data.url)
+    .first<{
+      webhook_id: string;
+      url: string;
+      events_json: string;
+      secret_ciphertext_b64: string | null;
+      enabled: number;
+    }>();
+
+  return Response.json({
+    webhookId: saved?.webhook_id ?? webhookId,
+    url: parsed.data.url,
+    events: saved ? (JSON.parse(saved.events_json) as string[]) : parsed.data.events,
+    hasSecret: Boolean(saved?.secret_ciphertext_b64),
+    enabled: (saved?.enabled ?? 1) !== 0,
+  });
+}
+
+async function handleDeleteWebhook(
+  env: Env,
+  auth: AuthContext,
+  webhookId: string
+): Promise<Response> {
+  const res = await env.CATALOG_DB.prepare(
+    `DELETE FROM alert_webhooks WHERE webhook_id = ? AND project_id = ? AND environment = ?`
+  )
+    .bind(webhookId, auth.projectId, auth.environment)
+    .run();
+  if (!res.meta.changes) return Response.json({ error: "WEBHOOK_NOT_FOUND" }, { status: 404 });
+  return Response.json({ webhookId, deleted: true });
+}
+
+async function signWebhookPayload(bodyText: string, timestampSec: number, secret: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${timestampSec}.${bodyText}`))
+  );
+  let hex = "";
+  for (const b of mac) hex += b.toString(16).padStart(2, "0");
+  return `t=${timestampSec},v1=${hex}`;
+}
+
+async function deliverAlertWebhooks(evt: OutboxQueueMessage, env: Env): Promise<void> {
+  const targets: Array<{ url: string; secret: string | null }> = [];
+  if (env.ALERT_WEBHOOK_URL?.trim() && evt.eventType === "run.dlq") {
+    targets.push({
+      url: env.ALERT_WEBHOOK_URL.trim(),
+      secret: env.ALERT_WEBHOOK_SECRET?.trim() || null,
+    });
+  }
+
+  try {
+    const { results } = await env.CATALOG_DB.prepare(
+      `SELECT url, events_json, secret_ciphertext_b64, secret_iv_b64
+       FROM alert_webhooks
+       WHERE project_id = ? AND environment = ? AND enabled = 1`
+    )
+      .bind(evt.projectId, evt.environment)
+      .all<{
+        url: string;
+        events_json: string;
+        secret_ciphertext_b64: string | null;
+        secret_iv_b64: string | null;
+      }>();
+
+    const { primary, previous } = resolveVaultSecrets(env);
+    for (const row of results) {
+      let subscribed: string[] = [];
+      try {
+        subscribed = JSON.parse(row.events_json) as string[];
+      } catch {
+        subscribed = ["run.dlq"];
+      }
+      if (!subscribed.includes(evt.eventType)) continue;
+      let secret: string | null = null;
+      if (row.secret_ciphertext_b64 && row.secret_iv_b64) {
+        secret = await decryptSecretValue(row.secret_ciphertext_b64, row.secret_iv_b64, primary, previous).catch(
+          () => null
+        );
+      }
+      targets.push({ url: row.url, secret });
+    }
+  } catch {
+    // Graceful no-op when unmigrated mock DB does not define alert_webhooks
+  }
+
+  if (targets.length === 0) return;
+
+  const payloadJson = JSON.stringify({
+    eventId: evt.eventId,
+    eventType: evt.eventType,
+    tenantId: evt.tenantId,
+    projectId: evt.projectId,
+    environment: evt.environment,
+    runId: evt.runId,
+    taskId: evt.taskId,
+    releaseId: evt.releaseId,
+    pool: evt.pool,
+    queueName: evt.queueName ?? null,
+    status: evt.status,
+    attemptCount: evt.attemptCount,
+    error:
+      evt.errorCode || evt.errorMessage
+        ? { code: evt.errorCode ?? "TASK_FAILED", message: evt.errorMessage ?? "" }
+        : null,
+    timestampMs: evt.timestampMs,
+  });
+  const tsSec = Math.floor(Date.now() / 1000);
+
+  await Promise.allSettled(
+    targets.map(async (target) => {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "x-flaretask-event": evt.eventType,
+        "x-flaretask-delivery": evt.eventId,
+      };
+      if (target.secret) {
+        headers["x-flaretask-signature"] = await signWebhookPayload(payloadJson, tsSec, target.secret);
+      }
+      await fetch(target.url, {
+        method: "POST",
+        headers,
+        body: payloadJson,
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+      });
+    })
+  );
 }
 
 const ProgressSchema = LeaseHeartbeatItemSchema.pick({ progressPct: true, progressMessage: true });
@@ -1548,7 +2401,7 @@ async function handleAttemptCallback(
 ): Promise<Response> {
   const bearer = extractBearer(request);
   if (!bearer) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET);
+  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
   if (!claims || claims.scope !== "attempt:exec" || !claims.attemptId || !claims.leaseId) {
     return Response.json({ error: "Invalid attempt token" }, { status: 403 });
   }
@@ -1677,18 +2530,35 @@ async function resolveReleaseRow(
 async function handleLogIngest(request: Request, env: Env): Promise<Response> {
   const bearer = extractBearer(request);
   if (!bearer) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET);
+  const claims = await verifyScopedToken(bearer, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
   if (!claims || claims.scope !== "attempt:exec") {
     return Response.json({ error: "Invalid attempt token" }, { status: 403 });
   }
 
-  const parsed = StreamLogsRequestSchema.safeParse(await request.json().catch(() => null));
+  const rawBytes = await readBoundedBytes(request, MAX_LOG_INGEST_BYTES);
+  if (rawBytes instanceof Response) return rawBytes;
+  let decodedJson: unknown = null;
+  try {
+    decodedJson = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    decodedJson = null;
+  }
+  const parsed = StreamLogsRequestSchema.safeParse(decodedJson);
   if (!parsed.success) {
     return Response.json({ error: "Invalid log payload" }, { status: 400 });
   }
   const { runId, attemptId, entries } = parsed.data;
   if (claims.runId !== runId || claims.attemptId !== attemptId) {
     return Response.json({ error: "Attempt token scope mismatch" }, { status: 403 });
+  }
+
+  // Verify the run exists on this project/environment shard (even if recently timed out/cancelled)
+  // so forged/deleted run tokens cannot write unbounded R2 log objects.
+  const sched = getSchedulerStub(env, claims.projectId, claims.environment, parseRunId(runId).shardId);
+  const runCheck = await sched.fetch(`https://scheduler.internal/runs/${encodeURIComponent(runId)}`);
+  await runCheck.body?.cancel();
+  if (!runCheck.ok) {
+    return Response.json({ error: "RUN_NOT_FOUND" }, { status: 404 });
   }
 
   const ndjson = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
@@ -1703,7 +2573,7 @@ async function authenticateRequest(request: Request, env: Env): Promise<AuthCont
   const token = extractBearer(request);
   if (!token) return null;
 
-  const jwt = await verifyScopedToken(token, env.JWT_SIGNING_SECRET);
+  const jwt = await verifyScopedToken(token, env.JWT_SIGNING_SECRET, env.PREVIOUS_JWT_SIGNING_SECRET);
   if (jwt && jwt.scope === "run:read") {
     return {
       tenantId: jwt.tenantId,

@@ -1,10 +1,10 @@
 {
   "name": "@flaretask/website",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "prebuild": "tsc -p ../../packages/protocol && tsc -p ../../packages/sdk && tsc -p ../../packages/cli && node ../../packages/local/build.mjs",
+    "prebuild": "tsc -p ../../packages/protocol && tsc -p ../../packages/sdk && npm run build -w @flaretask/cli && node ../../packages/local/build.mjs",
     "build": "node build.mjs",
     "dev": "npm run build && wrangler dev --local --port 8790",
     "check": "npm run build && node check.mjs && wrangler deploy --dry-run",

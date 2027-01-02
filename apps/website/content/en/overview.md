@@ -1,10 +1,20 @@
-# FlareTask documentation
+# Welcome to FlareTask
 
-FlareTask runs TypeScript tasks, retries failed work and resumes workflows after a timer, approval or child task. [Run the starter locally](./quickstart) with Node.js and npm. You can later [deploy to Cloudflare](./deployment) or [connect your own servers](./runners) for execution.
+When someone clicks **Generate report**, **Summarize with AI** or **Send emails** in your app, doing that work inside a normal web request makes the page hang—or fail when your serverless route hits a 10–60 second timeout.
 
-## Start with a report
+FlareTask lets your website hand that work off in milliseconds and respond right away. Cloudflare schedules your TypeScript tasks, runs them in parallel inside isolated containers, retries failures automatically, and gives you a built-in Dashboard to watch progress and logs. **No servers to manage.**
 
-Use Node.js 24 (minimum 22.19.0) and npm. Choose the default `tour` template when prompted.
+## How it works in 3 steps
+
+| Step | What you do | What FlareTask handles |
+| --- | --- | --- |
+| **1. Write a task** | Export an async TypeScript function in `workers/` | Bundles your code, dependencies and Zod input checks |
+| **2. Deploy once** | Run `npm run deploy` and approve in your browser | Sets up Workers, Containers, queues and storage on your Cloudflare account |
+| **3. Call from your app** | Call `tasks.trigger(...)` from Next.js, Hono, Express or any Node.js server | Runs jobs in the background, retries transient errors and streams logs to your Dashboard |
+
+## Try it on your computer in 60 seconds
+
+You don't need a Cloudflare account, credit card or Docker to see FlareTask work. With [Node.js 24](https://nodejs.org/en/download) installed, run one line at a time (press Enter to accept defaults):
 
 ```sh
 npm create flaretask@latest my-jobs
@@ -12,41 +22,20 @@ cd my-jobs
 npm run dev
 ```
 
-Open the Dashboard link in the terminal. The [quickstart](./quickstart) shows how to change the input to `report.summary` and watch the result update. You can also [run a live task in the browser](https://flaretask.dev/#playground). Use sample data only in that shared environment.
+When you see **2.50** in the terminal, you just ran a real background task (`report.summary`) that averaged `2` and `3`. Open the Dashboard link in your terminal to inspect the input, output and logs, then press **Ctrl+C** when you're ready to stop.
 
-## Trigger a task from an existing app
+> [!TIP]
+> Want to try without installing anything first? Run live tasks right in your browser in the [interactive playground](/#playground).
 
-Install the [SDK](https://www.npmjs.com/package/@flaretask/sdk) in your server project.
+## Choose how to organize your project
 
-```sh
-npm install @flaretask/sdk
-```
+As soon as you're ready to connect FlareTask to your own website, you can pick either project layout:
 
-[Publish the task](./deployment) and [configure the SDK](./trigger) with your control plane URL and project key. If the starter published it, set `TASK_PLATFORM_RELEASE_ID` to the remote release ID in `.flaretask/release.json`.
+| Layout | Best for | How it works |
+| --- | --- | --- |
+| **Separate `my-jobs` folder** *(easiest first step)* | Adding background jobs to an existing app in any framework | Keep tasks in `my-jobs` and deploy from there. Your website only installs `@flaretask/sdk` and triggers tasks by ID ([Call from your app](./connect)) |
+| **Inside your app repo** *(shared TypeScript types)* | Next.js or full-stack TypeScript monorepos | Put a `workers/` folder right inside your Next.js repo and add `@flaretask/cli` so Server Actions and tasks share types in one repository ([Next.js guide](./nextjs)) |
 
-```ts
-import { tasks } from "@flaretask/sdk"
+## Where to go next
 
-const run = await tasks.trigger("report.summary", { rows: [2, 3] })
-console.log(run.runId, run.releaseId)
-```
-
-The call returns when FlareTask accepts the request. Open the run in the [dashboard](./dashboard) or [read its status and output](./runs) from your application. For these two rows, the completed task returns a count of 2 and a mean of `"2.50"`.
-
-## Choose your path
-
-| Goal | Where to go |
-| --- | --- |
-| Understand how a run reaches a worker and what happens on failure | [Core concepts](./concepts) and [Retries and lifecycle hooks](./runtime) |
-| Move slow work out of a Next.js request | [Next.js Server Actions](./nextjs) and [Trigger options](./trigger) |
-| Port an existing job and verify behavior before cutover | [Migrate from Trigger.dev](./trigger-dev) |
-| Control when and how much work can run | [Queues and idempotency](./queues) and [Cron schedules](./schedules) |
-| Pause for approvals, timers, webhooks or child tasks | [Durable workflows and steps](./workflows) |
-| Connect a service written in another language | [HTTP API](./http) and [Run endpoints](./http-runs) |
-| Find a failed run or check a deployment | [Dashboard](./dashboard) and [Troubleshooting](./troubleshooting) |
-
-## Ship and operate tasks
-
-Use the [CLI reference](./cli) and [project configuration guide](./config) to inspect task discovery and bundle contents. Review [deployments and rollbacks](./deployment) before changing a shared environment's default release.
-
-For private network access, set up a [self-hosted runner](./runners) and restrict [runtime secrets](./secrets) to its pool. If you are implementing your own executor, start with the [runner protocol](./protocol).
+Follow the step-by-step path below, read the complete [Deploy guide & troubleshooting FAQ](./deploy-guide), jump straight to recipes like [calling external APIs with secrets](./secrets) and [scheduled Cron jobs](./schedules), or see how to [migrate an existing job from Trigger.dev](./trigger-dev).

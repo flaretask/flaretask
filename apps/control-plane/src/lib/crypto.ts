@@ -1,19 +1,53 @@
-const DEFAULT_DEV_SECRET = "dev-only-insecure-secret-change-in-production";
+const VAULT_KDF_CONTEXT_V2 = "flaretask:secrets-vault:aes-256-gcm:v2";
+const R2_SIGN_CONTEXT_V1 = "r2-download";
+
+function requireMasterSecret(secret?: string): string {
+  const trimmed = secret?.trim();
+  if (!trimmed) {
+    throw new Error("JWT_SIGNING_SECRET is required for cryptographic operations");
+  }
+  return trimmed;
+}
 
 /**
- * Derives a 256-bit AES-GCM key from the configured signing secret using SHA-256.
+ * Legacy v1 key derivation (direct SHA-256 of master secret), retained strictly
+ * for decrypting pre-v2 `encrypted_secrets` rows without manual migration.
  */
-async function deriveAesKey(masterSecret?: string): Promise<CryptoKey> {
-  const raw = new TextEncoder().encode(masterSecret ?? DEFAULT_DEV_SECRET);
+async function deriveLegacyV1AesKey(masterSecret: string): Promise<CryptoKey> {
+  const raw = new TextEncoder().encode(masterSecret);
   const hash = await crypto.subtle.digest("SHA-256", raw);
-  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["decrypt"]);
+}
+
+/**
+ * Domain-separated v2 AES-256-GCM key derivation using HMAC-SHA256PRF so the
+ * vault encryption key is cryptographically independent of JWT and R2 HMAC keys.
+ */
+async function deriveDomainSeparatedAesKey(masterSecret: string): Promise<CryptoKey> {
+  const prfKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(masterSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const derivedBits = await crypto.subtle.sign(
+    "HMAC",
+    prfKey,
+    new TextEncoder().encode(VAULT_KDF_CONTEXT_V2)
+  );
+  return crypto.subtle.importKey("raw", derivedBits, { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
 }
 
 export async function encryptSecretValue(
   plaintext: string,
   masterSecret?: string
 ): Promise<{ ciphertextB64: string; ivB64: string }> {
-  const key = await deriveAesKey(masterSecret);
+  const secret = requireMasterSecret(masterSecret);
+  const key = await deriveDomainSeparatedAesKey(secret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
@@ -21,7 +55,7 @@ export async function encryptSecretValue(
     new TextEncoder().encode(plaintext)
   );
   return {
-    ciphertextB64: bytesToBase64(new Uint8Array(encrypted)),
+    ciphertextB64: "v2:" + bytesToBase64(new Uint8Array(encrypted)),
     ivB64: bytesToBase64(iv),
   };
 }
@@ -29,13 +63,33 @@ export async function encryptSecretValue(
 export async function decryptSecretValue(
   ciphertextB64: string,
   ivB64: string,
-  masterSecret?: string
+  masterSecret?: string,
+  previousMasterSecret?: string
 ): Promise<string> {
-  const key = await deriveAesKey(masterSecret);
-  const ciphertext = base64ToBytes(ciphertextB64);
+  const primary = requireMasterSecret(masterSecret);
+  const isV2 = ciphertextB64.startsWith("v2:");
+  const rawCipherB64 = isV2 ? ciphertextB64.slice(3) : ciphertextB64;
+  const ciphertext = base64ToBytes(rawCipherB64);
   const iv = base64ToBytes(ivB64);
-  const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
-  return new TextDecoder().decode(decrypted);
+
+  const candidates = [primary];
+  if (previousMasterSecret?.trim() && previousMasterSecret.trim() !== primary) {
+    candidates.push(previousMasterSecret.trim());
+  }
+
+  let lastErr: unknown;
+  for (const candidate of candidates) {
+    try {
+      const key = isV2
+        ? await deriveDomainSeparatedAesKey(candidate)
+        : await deriveLegacyV1AesKey(candidate);
+      const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
+      return new TextDecoder().decode(decrypted);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Failed to decrypt secret value");
 }
 
 /**
@@ -49,8 +103,9 @@ export async function signR2DownloadUrl(params: {
   ttlSec?: number;
   secret?: string;
 }): Promise<string> {
+  const secret = requireMasterSecret(params.secret);
   const exp = Math.floor(Date.now() / 1000) + (params.ttlSec ?? 600);
-  const sig = await hmacHex(`${params.r2Key}:${exp}`, params.secret ?? DEFAULT_DEV_SECRET);
+  const sig = await hmacHex(`${R2_SIGN_CONTEXT_V1}:${params.r2Key}:${exp}`, secret);
   const url = new URL("/v1/r2/signed", params.baseUrl);
   url.searchParams.set("key", params.r2Key);
   url.searchParams.set("exp", String(exp));
@@ -58,22 +113,38 @@ export async function signR2DownloadUrl(params: {
   return url.toString();
 }
 
+function constantTimeHexEqual(expected: string, actual: string): boolean {
+  if (expected.length !== actual.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ actual.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export async function verifyR2DownloadSignature(params: {
   r2Key: string;
   exp: number;
   sig: string;
   secret?: string;
+  previousSecret?: string;
 }): Promise<boolean> {
+  if (!params.secret?.trim()) return false;
   if (!Number.isFinite(params.exp) || params.exp * 1000 < Date.now()) {
     return false;
   }
-  const expected = await hmacHex(`${params.r2Key}:${params.exp}`, params.secret ?? DEFAULT_DEV_SECRET);
-  if (expected.length !== params.sig.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= expected.charCodeAt(i) ^ params.sig.charCodeAt(i);
+  const secrets = [params.secret.trim()];
+  if (params.previousSecret?.trim() && params.previousSecret.trim() !== secrets[0]) {
+    secrets.push(params.previousSecret.trim());
   }
-  return diff === 0;
+  for (const s of secrets) {
+    const expectedV1Ctx = await hmacHex(`${R2_SIGN_CONTEXT_V1}:${params.r2Key}:${params.exp}`, s);
+    if (constantTimeHexEqual(expectedV1Ctx, params.sig)) return true;
+    // Accept pre-rotation legacy signature format during rolling upgrades
+    const expectedLegacy = await hmacHex(`${params.r2Key}:${params.exp}`, s);
+    if (constantTimeHexEqual(expectedLegacy, params.sig)) return true;
+  }
+  return false;
 }
 
 async function hmacHex(data: string, secret: string): Promise<string> {

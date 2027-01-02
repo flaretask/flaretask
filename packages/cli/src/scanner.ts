@@ -23,7 +23,7 @@ export interface ScanResult {
   taskFiles: DiscoveredTaskFile[];
   allTaskIds: string[];
   duplicateTaskIds: string[];
-  /** SHA-256 over scanned task dirs + transitive local lib/ imports + includeFiles + task.config.* */
+  /** SHA-256 over scanned task dirs + transitive local lib/workspace imports + includeFiles + task.config.* */
   codeHash: string;
   /** SHA-256 over lockfile (or package.json) + Node major version */
   depsHash: string;
@@ -44,9 +44,8 @@ const FORBIDDEN_NEXT_MODULES: Record<string, string> = {
 };
 
 const IMPORT_RE =
-  /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
-const TASK_ID_RE =
-  /\b(?:workflow|schemaTask|schedules\.task|task)\s*(?:<[^()]*?>)?\s*\(\s*\{[\s\S]*?\bid\s*:\s*['"]([^'"]+)['"]/g;
+  /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+const TASK_CALL_START_RE = /\b(?:workflow|schemaTask|schedules\.task|task)\b/g;
 
 export interface ScanOptions {
   projectRoot: string;
@@ -55,12 +54,159 @@ export interface ScanOptions {
   /** Legacy single workers directory (defaults to `"workers"`). */
   workersDir?: string;
   includeFiles?: string[];
+  /** Omit an untouched example from the entry points, never from transitive imports. */
+  excludeEntry?: string;
   nodeMajor?: string;
 }
 
 /**
+ * Extracts task IDs from `task({ id: "..." })` / `schemaTask<...>({ id: "..." })` / `workflow<...>({ id: "..." })`,
+ * handling arbitrarily nested TypeScript generic `<...>` and parentheses `(...)` cleanly.
+ */
+export function extractTaskIdsFromSource(source: string): string[] {
+  const cleaned = stripComments(source);
+  const ids: string[] = [];
+  for (const match of cleaned.matchAll(TASK_CALL_START_RE)) {
+    let idx = (match.index ?? 0) + match[0].length;
+    while (idx < cleaned.length && /\s/.test(cleaned[idx]!)) idx++;
+
+    // Skip balanced TypeScript generic parameter `<...>` even if it contains `() => void` or nested `<>`
+    if (cleaned[idx] === "<") {
+      let depth = 0;
+      while (idx < cleaned.length) {
+        const ch = cleaned[idx]!;
+        if (ch === "<") depth++;
+        else if (ch === ">") {
+          // Ignore `=>` arrow inside generic function types like `<{ fn: () => void }>`
+          if (cleaned[idx - 1] !== "=") {
+            depth--;
+            if (depth === 0) {
+              idx++;
+              break;
+            }
+          }
+        }
+        idx++;
+      }
+      while (idx < cleaned.length && /\s/.test(cleaned[idx]!)) idx++;
+    }
+
+    if (cleaned[idx] !== "(") continue;
+    idx++;
+    while (idx < cleaned.length && /\s/.test(cleaned[idx]!)) idx++;
+    if (cleaned[idx] !== "{") continue;
+
+    // Extract balanced `{ ... }` options object literal
+    let braceDepth = 0;
+    const objStart = idx;
+    let objEnd = -1;
+    let inQuote: string | null = null;
+    for (let i = objStart; i < cleaned.length; i++) {
+      const ch = cleaned[i]!;
+      if (inQuote) {
+        if (ch === "\\") {
+          i++;
+          continue;
+        }
+        if (ch === inQuote) inQuote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        inQuote = ch;
+        continue;
+      }
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") {
+        braceDepth--;
+        if (braceDepth === 0) {
+          objEnd = i + 1;
+          break;
+        }
+      }
+    }
+
+    const objBody = objEnd > objStart ? cleaned.slice(objStart + 1, objEnd - 1) : cleaned.slice(objStart + 1, objStart + 800);
+    // Find top-level `id: "..."` property inside options object
+    const idMatch = /(?:^|[,{\s])\bid\s*:\s*(['"`])([^'"`]+)\1/.exec(objBody);
+    if (idMatch?.[2]) {
+      ids.push(idMatch[2]);
+    }
+  }
+  return ids;
+}
+
+function stripComments(src: string): string {
+  let out = "";
+  let i = 0;
+  let quote: string | null = null;
+  while (i < src.length) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        out += src[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export function computeCodeHashForFiles(
+  projectRoot: string,
+  absFiles: Iterable<string>
+): { trackedSourceFiles: string[]; codeHash: string } {
+  const unique = new Set<string>();
+  for (const f of absFiles) {
+    if (fs.existsSync(f) && fs.statSync(f).isFile()) {
+      unique.add(path.resolve(f));
+    }
+  }
+  const items = [...unique]
+    .map((f) => ({ abs: f, rel: toPosix(path.relative(projectRoot, f)) }))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+
+  const codeHasher = crypto.createHash("sha256");
+  for (const item of items) {
+    codeHasher.update(item.rel);
+    codeHasher.update("\0");
+    codeHasher.update(fs.readFileSync(item.abs));
+    codeHasher.update("\0");
+  }
+  return {
+    trackedSourceFiles: items.map((x) => x.rel),
+    codeHash: codeHasher.digest("hex"),
+  };
+}
+
+/**
  * Scans configured task directories (`workers/`, `src/trigger/`, etc.), skips test files,
- * resolves transitive local imports (including `@/` tsconfig aliases), flags Next.js
+ * resolves transitive local imports (including `tsconfig` `extends` / `baseUrl` / `paths`
+ * AND local monorepo workspace symlinked packages like `@repo/db`), flags Next.js
  * request-bound imports, and computes deterministic `codeHash`, `depsHash`, and `taskContentHash`.
  */
 export function scanProjectTasks(options: ScanOptions): ScanResult {
@@ -78,11 +224,11 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
     }
   }
 
-  const tsconfigPaths = loadTsconfigPaths(projectRoot);
+  const tsconfigRes = loadTsconfigResolution(projectRoot);
   const workerFilesSet = new Set<string>();
   for (const dir of workersDirs) {
     for (const f of walkSourceFiles(dir)) {
-      workerFilesSet.add(f);
+      if (toPosix(path.relative(projectRoot, f)) !== options.excludeEntry) workerFilesSet.add(f);
     }
   }
   const workerFiles = [...workerFilesSet].sort();
@@ -92,13 +238,9 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
 
   for (const absFile of workerFiles) {
     const content = fs.readFileSync(absFile, "utf8");
-    const ids: string[] = [];
-    for (const m of content.matchAll(TASK_ID_RE)) {
-      const id = m[1];
-      if (id) {
-        ids.push(id);
-        taskIdCounts.set(id, (taskIdCounts.get(id) ?? 0) + 1);
-      }
+    const ids = extractTaskIdsFromSource(content);
+    for (const id of ids) {
+      taskIdCounts.set(id, (taskIdCounts.get(id) ?? 0) + 1);
     }
     taskFiles.push({
       relativePath: toPosix(path.relative(projectRoot, absFile)),
@@ -110,7 +252,7 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
     .filter(([, count]) => count > 1)
     .map(([id]) => id);
 
-  // BFS transitive local dependency graph starting from all worker files
+  // BFS transitive local & workspace dependency graph starting from all worker files
   const visited = new Set<string>();
   const queue = [...workerFiles];
   const diagnostics: ForbiddenImportDiagnostic[] = [];
@@ -121,10 +263,11 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
     visited.add(current);
 
     const content = fs.readFileSync(current, "utf8");
+    const cleaned = stripComments(content);
     const relCurrent = toPosix(path.relative(projectRoot, current));
 
-    for (const match of content.matchAll(IMPORT_RE)) {
-      const spec = match[1] ?? match[2];
+    for (const match of cleaned.matchAll(IMPORT_RE)) {
+      const spec = match[1] ?? match[2] ?? match[3];
       if (!spec) continue;
 
       const forbiddenReason = FORBIDDEN_NEXT_MODULES[spec];
@@ -137,7 +280,7 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
         continue;
       }
 
-      const resolved = resolveLocalImport(projectRoot, current, spec, tsconfigPaths);
+      const resolved = resolveLocalOrWorkspaceImport(projectRoot, current, spec, tsconfigRes);
       if (resolved && !visited.has(resolved)) {
         queue.push(resolved);
       }
@@ -156,18 +299,7 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
     visited.add(configFile);
   }
 
-  const trackedSourceFiles = [...visited]
-    .map((f) => ({ abs: f, rel: toPosix(path.relative(projectRoot, f)) }))
-    .sort((a, b) => a.rel.localeCompare(b.rel));
-
-  const codeHasher = crypto.createHash("sha256");
-  for (const item of trackedSourceFiles) {
-    codeHasher.update(item.rel);
-    codeHasher.update("\0");
-    codeHasher.update(fs.readFileSync(item.abs));
-    codeHasher.update("\0");
-  }
-  const codeHash = codeHasher.digest("hex");
+  const { trackedSourceFiles, codeHash } = computeCodeHashForFiles(projectRoot, visited);
 
   const depsHasher = crypto.createHash("sha256");
   depsHasher.update(`node:${nodeMajor}\0`);
@@ -175,17 +307,40 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
     "pnpm-lock.yaml",
     "package-lock.json",
     "yarn.lock",
+    "bun.lock",
     "bun.lockb",
     "package.json",
   ];
-  for (const candidate of lockCandidates) {
-    const abs = path.join(projectRoot, candidate);
-    if (fs.existsSync(abs)) {
-      depsHasher.update(candidate);
-      depsHasher.update("\0");
-      depsHasher.update(fs.readFileSync(abs));
-      break;
+  let foundLock = false;
+  let searchDir = projectRoot;
+  while (!foundLock) {
+    for (const candidate of lockCandidates) {
+      // Only fall back to package.json on projectRoot itself if no lockfile exists higher in a monorepo
+      if (candidate === "package.json" && searchDir !== projectRoot) continue;
+      const abs = path.join(searchDir, candidate);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        if (candidate === "package.json") {
+          // Check parent directories for a workspace lockfile first
+          const parentLock = findAncestorLockfile(path.dirname(searchDir));
+          if (parentLock) {
+            depsHasher.update(path.basename(parentLock));
+            depsHasher.update("\0");
+            depsHasher.update(fs.readFileSync(parentLock));
+            foundLock = true;
+            break;
+          }
+        }
+        depsHasher.update(candidate);
+        depsHasher.update("\0");
+        depsHasher.update(fs.readFileSync(abs));
+        foundLock = true;
+        break;
+      }
     }
+    if (foundLock) break;
+    const parent = path.dirname(searchDir);
+    if (parent === searchDir) break;
+    searchDir = parent;
   }
   const depsHash = depsHasher.digest("hex");
 
@@ -204,13 +359,27 @@ export function scanProjectTasks(options: ScanOptions): ScanResult {
     codeHash,
     depsHash,
     taskContentHash,
-    trackedSourceFiles: trackedSourceFiles.map((x) => x.rel),
+    trackedSourceFiles,
     diagnostics,
   };
 }
 
+function findAncestorLockfile(startDir: string): string | null {
+  let current = path.resolve(startDir);
+  const locks = ["pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"];
+  while (true) {
+    for (const l of locks) {
+      const candidate = path.join(current, l);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
 function isTestFileName(name: string): boolean {
-  return /\.(test|spec)\.(ts|tsx|mts|js|mjs|cjs)$/i.test(name);
+  return /\.(test|spec)\.(ts|tsx|mts|cts|js|mjs|cjs)$/i.test(name);
 }
 
 function walkSourceFiles(dir: string): string[] {
@@ -221,7 +390,7 @@ function walkSourceFiles(dir: string): string[] {
     if (entry.isDirectory()) {
       results.push(...walkSourceFiles(full));
     } else if (
-      /\.(ts|tsx|mts|js|mjs)$/.test(entry.name) &&
+      /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name) &&
       !entry.name.endsWith(".d.ts") &&
       !isTestFileName(entry.name)
     ) {
@@ -231,64 +400,235 @@ function walkSourceFiles(dir: string): string[] {
   return results.sort();
 }
 
-function loadTsconfigPaths(projectRoot: string): Record<string, string[]> {
-  const tsconfigPath = path.join(projectRoot, "tsconfig.json");
-  if (!fs.existsSync(tsconfigPath)) return {};
+interface TsconfigResolution {
+  baseUrlDir: string | null;
+  paths: Array<{ pattern: string; targets: string[]; baseDir: string }>;
+}
+
+function parseJsonc(raw: string): Record<string, unknown> | null {
   try {
-    const raw = fs
-      .readFileSync(tsconfigPath, "utf8")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*\/\/.*$/gm, "");
-    const parsed = JSON.parse(raw) as { compilerOptions?: { paths?: Record<string, string[]> } };
-    return parsed.compilerOptions?.paths ?? {};
+    const noComments = stripComments(raw).replace(/,\s*([}\]])/g, "$1");
+    const parsed = JSON.parse(noComments);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
-function resolveLocalImport(
-  projectRoot: string,
-  fromFile: string,
-  spec: string,
-  pathsMap: Record<string, string[]>
-): string | null {
-  let candidateBase: string | null = null;
+function resolveExtendsFile(fromDir: string, extendsSpec: string): string | null {
+  const candidates = extendsSpec.startsWith(".") || path.isAbsolute(extendsSpec)
+    ? [
+        path.resolve(fromDir, extendsSpec),
+        path.resolve(fromDir, `${extendsSpec}.json`),
+        path.resolve(fromDir, extendsSpec, "tsconfig.json"),
+      ]
+    : [];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+  }
+  return null;
+}
 
-  if (spec.startsWith("./") || spec.startsWith("../")) {
-    candidateBase = path.resolve(path.dirname(fromFile), spec);
-  } else {
-    for (const [pattern, targets] of Object.entries(pathsMap)) {
-      const prefix = pattern.replace(/\*$/, "");
-      if (spec.startsWith(prefix) && targets[0]) {
-        const targetPrefix = targets[0].replace(/\*$/, "");
-        const rest = spec.slice(prefix.length);
-        candidateBase = path.resolve(projectRoot, targetPrefix, rest);
-        break;
+function loadTsconfigResolution(projectRoot: string): TsconfigResolution {
+  const rootTsconfig = path.join(projectRoot, "tsconfig.json");
+  if (!fs.existsSync(rootTsconfig)) return { baseUrlDir: null, paths: [] };
+
+  const chain: Array<{ file: string; json: Record<string, unknown> }> = [];
+  const seen = new Set<string>();
+  let currentFile: string | null = rootTsconfig;
+
+  while (currentFile && !seen.has(currentFile)) {
+    seen.add(currentFile);
+    const parsed = parseJsonc(fs.readFileSync(currentFile, "utf8"));
+    if (!parsed) break;
+    chain.unshift({ file: currentFile, json: parsed });
+    const ext = parsed.extends;
+    if (typeof ext === "string") {
+      currentFile = resolveExtendsFile(path.dirname(currentFile), ext);
+    } else if (Array.isArray(ext) && typeof ext[ext.length - 1] === "string") {
+      currentFile = resolveExtendsFile(path.dirname(currentFile), ext[ext.length - 1] as string);
+    } else {
+      currentFile = null;
+    }
+  }
+
+  let baseUrlDir: string | null = null;
+  const mergedPaths = new Map<string, { pattern: string; targets: string[]; baseDir: string }>();
+
+  for (const { file, json } of chain) {
+    const dir = path.dirname(file);
+    const co = json.compilerOptions as { baseUrl?: string; paths?: Record<string, string[]> } | undefined;
+    if (typeof co?.baseUrl === "string") {
+      baseUrlDir = path.resolve(dir, co.baseUrl);
+    }
+    if (co?.paths && typeof co.paths === "object") {
+      const effectiveBase = baseUrlDir ?? dir;
+      for (const [pattern, targets] of Object.entries(co.paths)) {
+        if (Array.isArray(targets) && targets.length > 0) {
+          mergedPaths.set(pattern, {
+            pattern,
+            targets: targets.filter((t): t is string => typeof t === "string"),
+            baseDir: effectiveBase,
+          });
+        }
       }
     }
   }
 
-  if (!candidateBase) return null;
+  return { baseUrlDir, paths: [...mergedPaths.values()] };
+}
 
-  const stripped = candidateBase.replace(/\.js$/, "");
+function probeFileCandidates(candidateBase: string): string | null {
+  const stripped = candidateBase.replace(/\.(?:m?js|cjs)$/, "");
   const probes = [
     candidateBase,
     `${stripped}.ts`,
     `${stripped}.tsx`,
     `${stripped}.mts`,
+    `${stripped}.cts`,
     `${stripped}.js`,
     `${stripped}.mjs`,
+    `${stripped}.cjs`,
+    `${candidateBase}.json`,
     path.join(stripped, "index.ts"),
     path.join(stripped, "index.tsx"),
+    path.join(stripped, "index.mts"),
     path.join(stripped, "index.js"),
+    path.join(stripped, "index.mjs"),
   ];
-
   for (const probe of probes) {
     if (fs.existsSync(probe) && fs.statSync(probe).isFile()) {
       return probe;
     }
   }
   return null;
+}
+
+function extractExportTarget(expVal: unknown): string | null {
+  if (typeof expVal === "string") return expVal;
+  if (expVal && typeof expVal === "object") {
+    const rec = expVal as Record<string, unknown>;
+    for (const key of ["source", "import", "module", "node", "default", "require"]) {
+      if (rec[key] !== undefined) {
+        const nested = extractExportTarget(rec[key]);
+        if (nested && !nested.endsWith(".d.ts")) return nested;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveWorkspacePackageImport(fromFile: string, spec: string): string | null {
+  if (spec.startsWith("node:") || spec.startsWith(".") || spec.startsWith("/")) return null;
+  // Never track FlareTask's own SDK/protocol runtime packages as user source code
+  if (spec === "@flaretask/sdk" || spec.startsWith("@flaretask/")) return null;
+
+  const parts = spec.split("/");
+  const pkgName = spec.startsWith("@") ? (parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null) : parts[0] ?? null;
+  if (!pkgName) return null;
+  const subpath = spec.slice(pkgName.length).replace(/^\/+/, "");
+
+  let current = path.dirname(path.resolve(fromFile));
+  while (true) {
+    const nmCandidate = path.join(current, "node_modules", ...pkgName.split("/"));
+    if (fs.existsSync(nmCandidate)) {
+      let realPkgDir: string;
+      try {
+        realPkgDir = fs.realpathSync(nmCandidate);
+      } catch {
+        return null;
+      }
+      // If realpath lives OUTSIDE `node_modules`, it is a local monorepo workspace package!
+      const normalizedReal = toPosix(realPkgDir);
+      if (!normalizedReal.includes("/node_modules/")) {
+        if (subpath) {
+          const directSub = probeFileCandidates(path.join(realPkgDir, subpath));
+          if (directSub) return directSub;
+        }
+        const pkgJsonFile = path.join(realPkgDir, "package.json");
+        if (fs.existsSync(pkgJsonFile)) {
+          try {
+            const pkg = JSON.parse(fs.readFileSync(pkgJsonFile, "utf8")) as {
+              exports?: unknown;
+              module?: string;
+              main?: string;
+              source?: string;
+            };
+            const expKey = subpath ? `./${subpath}` : ".";
+            if (pkg.exports && typeof pkg.exports === "object") {
+              const expObj = pkg.exports as Record<string, unknown>;
+              const rawTarget = expObj[expKey] ?? (!subpath ? pkg.exports : undefined);
+              const targetRel = extractExportTarget(rawTarget);
+              if (targetRel) {
+                // If workspace package exports `./dist/index.js`, also check `./src/index.ts` first so unbuilt edits hash accurately!
+                const srcMirror = targetRel.replace(/^\.?\/?dist\//, "src/");
+                const foundSrc = probeFileCandidates(path.resolve(realPkgDir, srcMirror));
+                if (foundSrc) return foundSrc;
+                const foundDist = probeFileCandidates(path.resolve(realPkgDir, targetRel));
+                if (foundDist) return foundDist;
+              }
+            }
+            if (!subpath) {
+              for (const field of [pkg.source, pkg.module, pkg.main, "src/index.ts", "index.ts"]) {
+                if (typeof field === "string") {
+                  const srcMirror = field.replace(/^\.?\/?dist\//, "src/");
+                  const found =
+                    probeFileCandidates(path.resolve(realPkgDir, srcMirror)) ??
+                    probeFileCandidates(path.resolve(realPkgDir, field));
+                  if (found) return found;
+                }
+              }
+            }
+          } catch {
+            // ignore invalid workspace package.json
+          }
+        }
+      }
+      return null;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+function resolveLocalOrWorkspaceImport(
+  projectRoot: string,
+  fromFile: string,
+  spec: string,
+  tsconfig: TsconfigResolution
+): string | null {
+  if (spec.startsWith("./") || spec.startsWith("../")) {
+    return probeFileCandidates(path.resolve(path.dirname(fromFile), spec));
+  }
+
+  for (const entry of tsconfig.paths) {
+    const hasWildcard = entry.pattern.endsWith("*");
+    const prefix = hasWildcard ? entry.pattern.slice(0, -1) : entry.pattern;
+    if (hasWildcard ? spec.startsWith(prefix) : spec === prefix) {
+      const rest = hasWildcard ? spec.slice(prefix.length) : "";
+      for (const targetPattern of entry.targets) {
+        const targetPrefix = targetPattern.endsWith("*") ? targetPattern.slice(0, -1) : targetPattern;
+        const candidateBase = path.resolve(entry.baseDir, targetPrefix, rest);
+        // Ignore tsconfig paths mapped directly to node_modules or dist bundles outside user source
+        if (toPosix(candidateBase).includes("/node_modules/")) continue;
+        const hit = probeFileCandidates(candidateBase);
+        if (hit && hit.startsWith(projectRoot)) return hit;
+        if (hit && !toPosix(hit).includes("/packages/sdk/dist/")) return hit;
+      }
+    }
+  }
+
+  if (tsconfig.baseUrlDir && !spec.startsWith("node:")) {
+    const baseCandidate = path.resolve(tsconfig.baseUrlDir, spec);
+    if (!toPosix(baseCandidate).includes("/node_modules/")) {
+      const hit = probeFileCandidates(baseCandidate);
+      if (hit) return hit;
+    }
+  }
+
+  return resolveWorkspacePackageImport(fromFile, spec);
 }
 
 function toPosix(p: string): string {
