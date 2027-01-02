@@ -1515,9 +1515,9 @@
 /* Four concise plain-language steps synced to the active execution mode */
 .plain-steps {
   list-style: none;
-  margin: 0 0 18px;
-  padding: 14px 0 0;
-  border-top: 1px solid #23273b;
+  margin: 0 var(--pane) 18px;
+  padding: 16px 0 0;
+  border-top: 1px solid #323447;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 16px;
