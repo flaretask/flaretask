@@ -1,5 +1,10 @@
-<p align="center"><img src="docs/assets/flaretask.svg" width="60" height="65" alt="" /></p>
-<h1 align="center">FlareTask</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/flaretask-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/flaretask-logo-light.svg" />
+    <img src="docs/assets/flaretask-logo-light.svg" width="268" height="64" alt="FlareTask" />
+  </picture>
+</p>
 <p align="center">
   <a href="https://github.com/flaretask/flaretask/actions/workflows/ci.yml"><img src="https://github.com/flaretask/flaretask/actions/workflows/ci.yml/badge.svg?branch=main" alt="Test FlareTask" /></a>
   <a href="https://www.npmjs.com/package/create-flaretask"><img src="https://img.shields.io/npm/v/create-flaretask?label=npm" alt="create-flaretask on npm" /></a>
@@ -7,9 +12,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-347d65" alt="MIT license" /></a>
 </p>
 
-**Run TypeScript background jobs on your Cloudflare account.** Hand off slow work like generating reports, let your app respond right away and see the results in a Dashboard.
+**You write the tasks. Cloudflare runs them.** Open-source TypeScript background jobs and durable workflows on your own Cloudflare account—Workers schedule and run I/O tasks ($0 wait), Containers run heavy & native Node.js jobs, and **no servers to manage**.
 
-[Website](https://flaretask.dev) · [Quickstart](https://flaretask.dev/docs/quickstart) · [Deploy to Cloudflare](apps/website/content/en/deploy.md) · [Examples](https://github.com/flaretask/examples) · [Discussions](https://github.com/flaretask/flaretask/discussions) · [中文文档](apps/website/content/zh/overview.md)
+[Website](https://flaretask.dev) · [Quickstart](https://flaretask.dev/docs/quickstart) · [5-Min Guide](https://flaretask.dev/guide) · [Deploy to Cloudflare](apps/website/content/en/deploy.md) · [Examples](https://github.com/flaretask/examples) · [Discussions](https://github.com/flaretask/flaretask/discussions) · [中文文档](apps/website/content/zh/overview.md)
 
 ## 1. Run a job on your computer
 
@@ -80,15 +85,15 @@ For parallel jobs, retries, cancellation and approval, stop dev with Ctrl+C and 
 
 ## Add FlareTask to an existing app
 
-To call a deployed task from a website, [install the SDK on your server](apps/website/content/en/connect.md) and keep your project key private. Add the [full CLI](https://www.npmjs.com/package/@flaretask/cli) where you define and deploy tasks.
+To call a deployed task from a Next.js, Hono, or Express app, [install the SDK on your server](apps/website/content/en/connect.md) (works on Node.js 20+ and Edge) and keep your project key private. Add the [full CLI](https://www.npmjs.com/package/@flaretask/cli) where you define and deploy tasks.
 
 ```sh
-npm install @flaretask/sdk
+npm install @flaretask/sdk zod
 npm install --save-dev @flaretask/cli
-npm exec -- flaretask help
+npx flaretask dev --write-env .env.local
 ```
 
-Export a task from `workers/` or `src/trigger/`, then run `npm exec -- flaretask doctor` to check discovery. See [task configuration](https://flaretask.dev/docs/config) and the [CLI reference](https://flaretask.dev/docs/cli). Projects created with `npm create` already include the SDK, local runtime and a smaller CLI for the starter scripts.
+Export tasks from `workers/` or `src/trigger/`, then run `npx flaretask deploy` to provision Cloudflare resources, `npx flaretask secrets sync --env-file .env.prod --pools cloudflare` to encrypt and upload runtime secrets, or `npx flaretask link` to reconnect an existing Cloudflare deployment from a new machine. See [task configuration](https://flaretask.dev/docs/config) and the [CLI reference](https://flaretask.dev/docs/cli).
 
 ## Write a task
 
@@ -116,38 +121,44 @@ const run = await client.trigger<typeof greet>("welcome", { name: "FlareTask" })
 
 [Task options](apps/website/content/en/tasks.md) · [Typed triggers](apps/website/content/en/trigger.md) · [Queues](apps/website/content/en/queues.md) · [Durable workflows](apps/website/content/en/workflows.md) · [Dashboard](apps/website/content/en/dashboard.md)
 
-## How a run travels
+## How a run travels (Dual-Engine)
 
-Your app submits jobs independently. The scheduler can dispatch several at once, up to the queue and runner limits.
+Your app submits jobs independently. The scheduler coordinates queues, cron schedules (with optional circuit breakers and per-environment filters), retries, and durable workflows (`ctx.step`, `waitForApproval`, `ctx.continueAsNew`).
 
 ```mermaid
 flowchart LR
   app["Your website or API"] -->|SDK| api
   subgraph cf["Your Cloudflare account"]
     api["Worker API + Dashboard"] --> scheduler["Scheduler · Durable Objects"]
-    subgraph managed["Cloudflare Containers"]
-      resize["Resize image"]
-      report["Generate report"]
-      email["Send email"]
+    scheduler -->|"runtime: worker / auto (I/O)"| workerExec["Companion Worker · $0 I/O wait"]
+    subgraph managed["Cloudflare Containers (Node.js 24)"]
+      resize["Native addons (sharp)"]
+      report["Heavy compute / >15m"]
     end
-    scheduler --> resize
+    scheduler -->|"lite / basic / io / standard"| resize
     scheduler --> report
-    scheduler --> email
     scheduler --- storage["D1 · R2 · Queues"]
     scheduler --> pool["Runner pool"]
   end
   pool <-->|outbound WSS| runner["Optional self-hosted agents"]
 ```
 
-The API runs on [Workers](https://developers.cloudflare.com/workers/). The scheduler uses [Durable Objects](https://developers.cloudflare.com/durable-objects/) to coordinate execution in [Containers](https://developers.cloudflare.com/containers/). [D1](https://developers.cloudflare.com/d1/) indexes runs, [R2](https://developers.cloudflare.com/r2/) stores bundles and artifacts, and [Queues](https://developers.cloudflare.com/queues/) delivers run events.
+- **Cloudflare Dual-Engine (`runtime: "auto"`)**: Pure I/O tasks (≤15m, API/AI/webhooks) run directly inside a Companion [Cloudflare Worker](https://developers.cloudflare.com/workers/) over private Service Bindings with **$0 wall-clock I/O wait**, while native addons (`sharp`, `.node`), `child_process`, or long-running jobs run in [Cloudflare Containers](https://developers.cloudflare.com/containers/) (`lite` 1/16 vCPU up to `standard-4`, with **10s adaptive idle sleep**).
+- **Unified Control Plane**: [Durable Objects](https://developers.cloudflare.com/durable-objects/) coordinate scheduling, retries, and workflow checkpoints; [D1](https://developers.cloudflare.com/d1/) indexes runs and stores AES-256-GCM encrypted runtime secrets; [R2](https://developers.cloudflare.com/r2/) stores bundles, logs, and >128 KB payloads; [Queues](https://developers.cloudflare.com/queues/) deliver status events.
+- **Hybrid escape hatch**: [Connect your own servers](apps/website/content/en/runners.md) over outbound WSS (zero inbound ports) for GPUs, headless browsers, or private VPC databases—the Cloudflare scheduler and Dashboard stay unified.
 
-Deploying task code creates a **release**. Calling `trigger` creates a **run**. The scheduler selects a release and grants an execution **attempt** when capacity is free. Retries belong to the same run. Workflow waits save progress and release capacity. See [one run, step by step](docs/architecture.md).
+### Limits & guarantees
 
-In the local starter, Miniflare runs the Worker and emulates the Cloudflare bindings. A local Node supervisor executes the task. You can test the scheduling path before provisioning infrastructure. Cloudflare billing, container startup and network latency require separate live tests.
+| Dimension | Default / Limit | Behavior |
+| --- | --- | --- |
+| Delivery | At-least-once + `idempotencyKey` | Exponential backoff retries; deduplicate double-clicks or webhook replays |
+| Inline input / output | 128 KB | Larger payloads auto-offload to R2 (Claim-Check); `runs.retrieveOutput()` hydrates transparently |
+| Code + native deps bundle | 512 MiB | >16 MiB streams via R2 Multipart Upload; auto-fetches Linux prebuilts on macOS/Windows |
+| Managed containers & sleep | 4 slots (`--cap N`) · 10s idle | `lite` (256 MiB) & `io` (16 concurrent jobs) tiers; idle VMs sleep to $0 compute |
+| Retention & logs | 7d hot / 30d archive · 2,500 chunks | Full DO hot state for 7d, D1 archive days 8–30; `?cursor=` incremental log streaming |
+| Node.js compatibility | SDK ≥ 20 / CLI ≥ 22.19 | Call tasks from Node 20/22/24 or Edge; local dev & CLI recommend Node 24 |
 
-Use Cloudflare Containers for execution, or [connect your own machines](apps/website/content/en/runners.md) for workloads that need a particular browser, GPU or network. The scheduler stays on Cloudflare in both modes.
-
-[Architecture](docs/architecture.md) · [Releases and rollbacks](apps/website/content/en/deployment.md) · [Operator setup and recovery](docs/cloud-deployment.md)
+[Architecture](docs/architecture.md) · [How it works](apps/website/content/en/concepts.md) · [Releases and rollbacks](apps/website/content/en/deployment.md) · [Operator setup and recovery](docs/cloud-deployment.md)
 
 ## Explore and contribute
 
