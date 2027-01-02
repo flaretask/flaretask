@@ -20,6 +20,8 @@ export const icon = (name, n = 17) =>
     )
     .join("")}</svg>`
 export const fire = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 26" width="30" height="33" aria-hidden="true" shape-rendering="crispEdges"><path fill="#ff602c" d="M10 0h3v3h3v3h2v6h2V9h2v5h2v6h-2v3h-3v2H5v-2H2v-3H0v-7h2V9h2v5h2v-4h2V7h2z"/><path fill="#ff9e38" d="M11 6h2v4h2v3h2v5h3v-3h2v5h-2v2h-3v3H7v-2H4v-4H2v-3h4v2h2v-6h2V9h1z"/><path fill="#ffdf88" d="M11 14h2v3h2v3h2v3h-2v2H9v-2H7v-4h2v-2h2z"/></svg>`
+export const githubIcon = (n = 18) =>
+  `<svg aria-hidden="true" width="${n}" height="${n}" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a10.97 10.97 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>`
 export const pages = [
   [
     "Start here",
@@ -221,8 +223,8 @@ export function shell({ zh, path, title, desc, body, kind, origin }) {
     [doc(), t("Docs", "文档"), "docs"],
     [l("/examples"), t("Examples", "示例"), "examples"],
     [l("/changelog"), t("Changelog", "更新日志"), "changelog"],
-    ["https://github.com/flaretask/flaretask", "GitHub", "github"],
   ]
+  const repoUrl = "https://github.com/flaretask/flaretask"
   const logo = `<a class="brand" href="${home}">${fire}FlareTask</a>`
   const nav = links
     .map(
@@ -245,16 +247,18 @@ ${canonical}<link rel="alternate" hreflang="en" href="${origin + path}"><link re
 <header class="top"><div class="wrap row">${logo}<nav>${nav}</nav>
 <div class="tools"><button data-search aria-label="${search}" title="${search} (Ctrl K)">${icon("Search", 17)}<span>${search}</span><kbd>⌘ K</kbd></button>
 <a class="language" href="${alt}" lang="${zh ? "en" : "zh-CN"}" aria-label="${zh ? "English" : "简体中文"}" title="${zh ? "English" : "简体中文"}">${icon("Globe", 17)}<span>${zh ? "中文" : "EN"}</span>${icon("ArrowLeftRight", 12)}</a>
+<a class="github-icon" href="${repoUrl}" target="_blank" rel="noopener noreferrer" aria-label="GitHub" title="GitHub">${githubIcon(19)}</a>
 <a class="btn top-cta" href="${doc("quickstart")}">${start} ${icon("ArrowUpRight", 16)}</a><button class="burger" aria-label="Menu" aria-controls="menu" aria-expanded="false">${icon("Menu", 23)}</button></div></div>
-<div id="menu" hidden>${nav}<a href="${doc("quickstart")}">${start} →</a></div></header>
+<div id="menu" hidden>${nav}<a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub ↗</a><a href="${doc("quickstart")}">${start} →</a></div></header>
 ${body}
-<footer><div class="wrap"><div class="footlinks"><div>${logo}<p>${t("Background tasks for TypeScript.", "为 TypeScript 开发者打造的后台任务平台。")}</p></div>
+<footer><div class="wrap"><div class="footlinks"><div>${logo}<p>${t("Background tasks for TypeScript.", "为 TypeScript 开发者打造的后台任务平台。")}</p><a class="foot-github" href="${repoUrl}" target="_blank" rel="noopener noreferrer">${githubIcon(16)}<span>flaretask/flaretask</span>${icon("ArrowUpRight", 13)}</a></div>
 ${[
   [
     t("Product", "产品"),
     [home + "#how-it-works", t("How it works", "工作原理")],
     [home + "#limits", t("Limits & guarantees", "边界与保障")],
     ...links.filter((_, i) => i !== 2),
+    [repoUrl, "GitHub"],
   ],
   [
     t("Developers", "开发者"),
@@ -280,7 +284,7 @@ ${[
       `<div><strong>${name}</strong>${items.map(([u, n]) => `<a href="${u}">${n}</a>`).join("")}</div>`,
   )
   .join("")}
-</div><div class="copyright"><span>© 2027 FlareTask</span><a class="site-host" href="https://developers.cloudflare.com/workers/static-assets/" target="_blank" rel="noopener noreferrer">${t("Site hosted on", "官网托管于")} Workers Static Assets ${icon("ArrowUpRight", 13)}</a><a href="${alt}">${icon("Languages")} ${zh ? "English" : "简体中文"}</a></div></div></footer>
+</div><div class="copyright"><span>© 2027 FlareTask</span><a class="site-host" href="https://developers.cloudflare.com/workers/static-assets/" target="_blank" rel="noopener noreferrer">${t("Site hosted on", "官网托管于")} Workers Static Assets ${icon("ArrowUpRight", 13)}</a><div class="copyright-right"><a class="copyright-github" href="${repoUrl}" target="_blank" rel="noopener noreferrer" aria-label="GitHub" title="GitHub">${githubIcon(16)}<span>GitHub</span></a><a href="${alt}">${icon("Languages")} ${zh ? "English" : "简体中文"}</a></div></div></div></footer>
 <dialog aria-label="${search}"><form method="dialog">${icon("Search", 21)}<input type="search" autocomplete="off" spellcheck="false" placeholder="${search}…" aria-label="${search}"><button value="close" aria-label="${t("Close", "关闭")}"><kbd>Esc</kbd></button></form><div id="matches"></div><div class="hints">↑ ↓ ${t("Navigate", "选择")} &nbsp; ↵ ${t("Open", "打开")}</div></dialog>
 <div role="status" class="toast"></div>
 </body></html>`

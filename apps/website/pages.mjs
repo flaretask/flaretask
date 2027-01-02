@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { icon, loc, codeBlock, pages, article, esc, slugs, fire } from "./theme.mjs"
+import { icon, loc, codeBlock, pages, article, esc, slugs, fire, githubIcon } from "./theme.mjs"
 import { architecture, cloudMark, containerMark, serviceLink } from "./architecture.mjs"
 
 const createProject = "npm create flaretask@latest my-jobs"
@@ -212,7 +212,7 @@ const runs = await Promise.all(
  <section class="wrap bottomline">${fire}<h2>${t("Run your first task.", "运行第一个任务。")}</h2>
  <p>${t("Use Node.js 24 and npm. Open the Dashboard link in your terminal to see the result.", "推荐使用 Node.js 24 和 npm。运行后打开终端里的控制台链接，查看任务结果。")}</p>
  ${codeBlock(quickstartCommands, "sh", zh)}
- <div class="actions"><a class="btn primary" href="${doc("quickstart")}">${t("Read the quickstart", "查看快速入门")} ${icon("ArrowRight")}</a><a class="btn subtle" href="/flaretask-starter.zip" download>${icon("Download")} ${t("Download ZIP", "下载 ZIP")}</a></div></section></main>`
+ <div class="actions"><a class="btn primary" href="${doc("quickstart")}">${t("Read the quickstart", "查看快速入门")} ${icon("ArrowRight")}</a><a class="btn subtle" href="/flaretask-starter.zip" download>${icon("Download")} ${t("Download ZIP", "下载 ZIP")}</a><a class="btn subtle" href="https://github.com/flaretask/flaretask" target="_blank" rel="noopener noreferrer">${githubIcon(16)} ${t("Star on GitHub", "GitHub 源码")}</a></div></section></main>`
 }
 function limitRows(zh) {
   const { t } = loc(zh)
@@ -477,6 +477,7 @@ npm run remove`
         <a class="btn primary" href="${doc("quickstart")}">${t("Step-by-step Quickstart", "逐步上手教程")} ${icon("ArrowRight", 16)}</a>
         <a class="btn subtle" href="${doc("deploy")}">${t("Deploy to Cloudflare", "部署到 Cloudflare")}</a>
         <a class="btn subtle" href="${doc()}">${t("Browse all 27 docs", "浏览全部 27 篇文档")}</a>
+        <a class="btn subtle" href="https://github.com/flaretask/flaretask" target="_blank" rel="noopener noreferrer">${githubIcon(16)} GitHub</a>
       </div>
     </section>
   </article>

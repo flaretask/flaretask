@@ -2299,6 +2299,48 @@ dialog input {
   }
 }
 
+/* GitHub icon placements (header right, footer brand, bottom copyright bar) */
+.github-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  color: #cfd2e3;
+  border: 1px solid transparent;
+}
+.github-icon:hover {
+  color: var(--ink);
+  background: #ffffff0c;
+  border-color: var(--line);
+}
+.foot-github {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 16px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  font: 500 13px/1 var(--mono);
+  color: #d6d9ea;
+  background: #ffffff07;
+  border: 1px solid var(--line);
+}
+.foot-github:hover {
+  color: var(--orange);
+  border-color: #ff8a5066;
+}
+.copyright-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 18px;
+}
+.copyright-github {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   html {
