@@ -3,6 +3,7 @@ import {
   type DurationInput,
   type MachinePreset,
   type RuntimeProfile,
+  type TaskRuntimeOption,
 } from "@flaretask/protocol";
 
 export interface TaskRetryDefaults {
@@ -31,8 +32,10 @@ export interface TaskPlatformConfig {
   project?: string;
   /** Directories scanned for `task()`, `schemaTask()`, and `schedules.task()` definitions. */
   dirs?: string[];
-  /** Default runtime profile (`node24-slim`, `node22-slim`, `node22-media`, `node22-browser`). */
-  runtime?: RuntimeProfile;
+  /** Default runtime profile (`"auto"`, `"worker"`, `"node24-slim"`, `"node22-slim"`, `"node22-media"`, `"node22-browser"`). */
+  runtime?: TaskRuntimeOption;
+  /** Container runtime used when `runtime: "auto"` routes a heavy/native task to a Container (defaults to `"node24-slim"`). */
+  containerRuntime?: Exclude<RuntimeProfile, "worker">;
   /** Default compute tier (`lite`, `basic`, `standard-1`..`standard-4`). */
   machine?: MachinePreset;
   /** Default pool (`"cloudflare"` or `"self-hosted:<poolId>"`). */
@@ -49,7 +52,8 @@ export interface TaskPlatformConfig {
 export interface NormalizedTaskPlatformConfig {
   project?: string;
   dirs: string[];
-  runtime: RuntimeProfile;
+  runtime: TaskRuntimeOption;
+  containerRuntime: Exclude<RuntimeProfile, "worker">;
   machine: MachinePreset;
   pool: string;
   maxDurationSec: number;
@@ -86,6 +90,7 @@ export function normalizePlatformConfig(
     project: config.project,
     dirs: config.dirs && config.dirs.length > 0 ? config.dirs : ["./workers"],
     runtime: config.runtime ?? "node22-slim",
+    containerRuntime: config.containerRuntime ?? "node24-slim",
     machine: config.machine ?? "basic",
     pool: config.pool ?? "cloudflare",
     maxDurationSec: config.maxDuration !== undefined ? parseDurationSec(config.maxDuration) : 300,

@@ -99,8 +99,11 @@ export function workerConfig(state) {
       MANAGED_CONTAINER_ROUTE: "durable_object", MANAGED_MAX_INSTANCES: String(cap),
       ...(image === managedImage ? { MANAGED_BASE_IMAGE: image } : {}),
       ...(state.supervisor ? { SUPERVISOR_EXPECTED_SHA256: state.supervisor } : {}),
-      DEFAULT_SLEEP_AFTER_SEC: "60", MAX_ALARM_BATCH_SIZE: "150", HOT_RETENTION_DAYS: "7",
+      DEFAULT_SLEEP_AFTER_SEC: "60", ADAPTIVE_IDLE_SLEEP_SEC: "10", MAX_ALARM_BATCH_SIZE: "150", HOT_RETENTION_DAYS: "7",
     },
+    ...(state.workerExecutorDeployed
+      ? { services: [{ binding: "WORKER_EXECUTOR", service: `${names.worker}-exec` }] }
+      : {}),
     d1_databases: [{
       binding: "CATALOG_DB", database_name: names.db, database_id: ids.db,
       migrations_dir: "migrations",
@@ -221,6 +224,7 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
     if (typeof key !== "string" || !key.startsWith(projectPrefix)) return false;
     const rel = key.slice(projectPrefix.length);
     return /^bundles\/(?:code|deps-linux-amd64|deps-linux-arm64)\/[0-9a-f]{64}\.tar\.gz$/.test(rel) ||
+      /^bundles\/worker\/[0-9a-f]{64}\.mjs$/.test(rel) ||
       /^logs\/run_s\d+_[a-z0-9]{12,32}\/[a-zA-Z0-9_-]{1,64}\/[0-9]{10,16}-[0-9a-f]{8}\.ndjson$/.test(rel) ||
       /^inputs\/[0-9a-f]{64}\.json$/.test(rel) ||
       /^runs\/run_s\d+_[a-z0-9]{12,32}\/attempts\/[a-zA-Z0-9_-]{1,64}\/(?!\.+$)[a-zA-Z0-9._-]{1,256}$/.test(rel);
@@ -347,6 +351,36 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
     removeTag: tag => registry(["delete", names.repo + ":" + tag, "--skip-confirmation"]),
     migrate: () => invoke(["d1", "migrations", "apply", "CATALOG_DB", "--remote", "--force"], { env, config: config() }),
     deploy: signingFile => invoke(["deploy"], { env, config: config(), signingFile }),
+    deployWorkerExecutor(bundleBuffer, workerSha256) {
+      const execName = names.executorWorker ?? `${names.worker}-exec`;
+      const source = readTemplate();
+      const execDir = mkdtempSync(join(tmpdir(), "flaretask-exec-"));
+      try {
+        const entryFile = join(execDir, "worker-entry.mjs");
+        writeFileSync(entryFile, bundleBuffer);
+        const execConfig = {
+          name: execName,
+          account_id: account,
+          main: entryFile,
+          compatibility_date: source.compatibility_date,
+          compatibility_flags: ["nodejs_compat"],
+          workers_dev: false,
+          preview_urls: false,
+          send_metrics: false,
+          limits: { cpu_ms: 300_000 },
+          vars: {
+            FLARETASK_WORKER_SHA256: workerSha256,
+            CONTROL_PLANE_CALLBACK_URL: `https://${names.worker}.${state.subdomain}.workers.dev`,
+          },
+          services: [{ binding: "CONTROL_PLANE", service: names.worker }],
+        };
+        return invoke(["deploy"], { env, config: execConfig });
+      } finally {
+        rmSync(execDir, { recursive: true, force: true });
+      }
+    },
+    removeWorkerExecutor: () =>
+      request("/workers/scripts/" + (names.executorWorker ?? `${names.worker}-exec`) + "?force=true", "DELETE", undefined, true),
     async seed(keyHash) {
       const now = Date.now();
       await query("INSERT OR IGNORE INTO projects(project_id,tenant_id,name,created_at_ms) VALUES (?,?,?,?)",
@@ -370,11 +404,32 @@ export function cloudProvider(state, env, { fetchImpl = globalThis.fetch, invoke
     },
     async health(key) {
       const url = config().vars.CONTROL_PLANE_CALLBACK_URL;
-      const status = await (await http(url + "/healthz", {}, "Worker health check")).json();
+      const getWithPropagationRetry = async (targetUrl, options, label) => {
+        for (let attempt = 0; ; attempt++) {
+          let res;
+          try {
+            res = await fetchImpl(targetUrl, { ...options, redirect: "error", signal: AbortSignal.timeout(45_000) });
+          } catch {
+            if (attempt >= 4) {
+              throw new CloudError(label + " failed or timed out. Verify connectivity and remote state.");
+            }
+            await delay(2_000 * (attempt + 1));
+            continue;
+          }
+          if (res.ok) return res;
+          const status = res.status;
+          await res.body?.cancel().catch(() => {});
+          if (attempt >= 4 || (status < 500 && ![404, 408, 429].includes(status))) {
+            throw new CloudError(`${label} failed (HTTP ${status}). Check the account, resource and token permissions.`);
+          }
+          await delay(2_000 * (attempt + 1));
+        }
+      };
+      const status = await (await getWithPropagationRetry(url + "/healthz", {}, "Worker health check")).json();
       check(status.ok === true && status.env === "production", "Worker is not in production mode.");
       const auth = { headers: { authorization: "Bearer " + key } };
       for (const [path, field] of [["/v1/releases", "releases"], ["/v1/runs?limit=1", "runs"]]) {
-        const body = await (await http(url + path, auth, "Authenticated " + field + " check")).json();
+        const body = await (await getWithPropagationRetry(url + path, auth, "Authenticated " + field + " check")).json();
         check(Array.isArray(body[field]), "Unexpected " + field + " response.");
       }
     },

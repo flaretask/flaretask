@@ -17,6 +17,10 @@ export const weekdayDigest = schedules.task({
   cron: {
     pattern: "0 9 * * 1-5",
     timezone: "America/New_York",
+    environments: ["production"], // Optional: auto-disabled in staging/preview deploys
+  },
+  circuitBreaker: {
+    maxConsecutiveFailures: 5, // Optional: auto-pause if broken 5 times in a row
   },
   async run({ timestamp, timezone }, ctx) {
     const localDate = new Intl.DateTimeFormat("en-CA", {
@@ -89,7 +93,9 @@ A 5-field Cron expression reads from left to right: **`minute` (0–59) · `hour
 > [!TIP] Prefer `timestamp` over `new Date()` for daily reports
 > If a container takes a few seconds to cold-start at `23:59:58`, `new Date()` might cross midnight, whereas `timestamp` always reflects the exact scheduled slot!
 
-> [!DETAILS] Under the hood: missed intervals, Daylight Saving Time & tags
+> [!DETAILS] Under the hood: missed intervals, circuit breakers, Daylight Saving Time & tags
 > - **Automatic deduplication**: FlareTask powers schedules with Cloudflare Durable Object Alarms and gives each slot a deterministic idempotency key (`cron:<scheduleId>:<epochSeconds>`), so one scheduled slot won't fire twice.
+> - **Circuit breaker protection (`circuitBreaker`)**: When `maxConsecutiveFailures` is set and a schedule fails that many consecutive runs (after retries exhaust), FlareTask automatically pauses the schedule (`paused_reason: "CIRCUIT_OPEN"`) so a broken upstream API never silently wastes cloud compute. Fix the issue and call `POST /v1/schedules/<scheduleId>/resume` (or redeploy) to resume.
+> - **Environment filtering (`environments`)**: Pass `environments: ["production"]` (case-insensitive) inside `cron` or top-level `schedules.task` options to keep production-only Crons automatically disabled in `staging` or preview environments.
 > - **Finding scheduled runs**: Every Cron-triggered run is automatically tagged with `schedule` and `schedule:sched_<taskId>`, making it easy to filter in the Dashboard or via `runs.list({ tag: "schedule" })`.
 > - **Daylight Saving Time**: Local wall-clock times can skip or repeat an hour during DST shifts. For strict fixed-interval polling (like every 15 minutes), use `"UTC"`.

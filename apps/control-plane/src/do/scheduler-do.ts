@@ -3,9 +3,11 @@ import {
   PayloadRefSchema,
   WorkflowWaitSchema,
   WorkflowEventRequestSchema,
+  WorkflowContinueAsNewSchema,
   type WorkflowWait,
   type WorkflowResume,
   type WorkflowEventRequest,
+  type WorkflowContinueAsNew,
   createAttemptId,
   createEventId,
   createLeaseId,
@@ -39,6 +41,8 @@ import {
 export interface StoredBundlesInfo {
   codeR2Key: string;
   codeSha256: string;
+  workerR2Key?: string;
+  workerSha256?: string;
   depsByArch: Record<string, { r2Key: string; sha256: string }>;
 }
 
@@ -63,6 +67,7 @@ export interface EnqueueRunInput {
   tags?: string[];
   parentRunId?: string | null;
   replayedFrom?: string;
+  scheduleId?: string | null;
   bundles?: StoredBundlesInfo | null;
   idempotencyKey: string;
   idempotencyKeyTtlSec?: number | null;
@@ -102,6 +107,7 @@ type RunRow = {
   tags_json: string;
   parent_run_id: string | null;
   replayed_from: string | null;
+  schedule_id: string | null;
   bundles_json: string | null;
   primary_region: string;
   idempotency_key: string;
@@ -162,6 +168,9 @@ type ScheduleRow = {
   cron_expr: string;
   timezone: string;
   enabled: number;
+  consecutive_failures: number;
+  max_consecutive_failures: number | null;
+  paused_reason: string | null;
   next_fire_ms: number | null;
   last_fire_ms: number | null;
 };
@@ -317,6 +326,15 @@ export class SchedulerDO {
           .toArray();
         return Response.json({ schedules: rows });
       }
+      const resumeScheduleMatch = /^\/schedules\/([^/]+)\/resume$/.exec(url.pathname);
+      if (request.method === "POST" && resumeScheduleMatch) {
+        return this.handleResumeSchedule(decodeURIComponent(resumeScheduleMatch[1]!));
+      }
+      if (request.method === "POST" && url.pathname === "/schedule-outcome") {
+        const body = (await request.json()) as { scheduleId: string; ok: boolean };
+        await this.recordScheduleOutcome(body.scheduleId, body.ok);
+        return Response.json({ ok: true });
+      }
       if (request.method === "POST" && url.pathname === "/grant-lease") {
         const body = (await request.json()) as {
           runId: string;
@@ -372,6 +390,7 @@ export class SchedulerDO {
           leaseId: string;
           ok: boolean;
           suspend?: WorkflowWait;
+          continueAsNew?: WorkflowContinueAsNew;
           output?: PayloadRef;
           error?: StructuredTaskError;
         };
@@ -523,6 +542,7 @@ export class SchedulerDO {
         concurrencyKey: null,
         concurrencyLimit: null,
         tags: ["schedule", `schedule:${sched.schedule_id}`],
+        scheduleId: sched.schedule_id,
         bundles: sched.bundles_json ? (JSON.parse(sched.bundles_json) as StoredBundlesInfo) : null,
         idempotencyKey: `cron:${sched.schedule_id}:${fireEpochSec}`,
         inputHash,
@@ -748,6 +768,9 @@ export class SchedulerDO {
     const bundles: StoredBundlesInfo = {
       codeR2Key: manifest.codeBundle.r2Key,
       codeSha256: manifest.codeBundle.sha256,
+      ...(manifest.workerBundle
+        ? { workerR2Key: manifest.workerBundle.r2Key, workerSha256: manifest.workerBundle.sha256 }
+        : {}),
       depsByArch: Object.fromEntries(
         Object.entries(manifest.depsBundles).map(([arch, ref]) => [
           arch,
@@ -779,8 +802,9 @@ export class SchedulerDO {
           schedule_id, tenant_id, project_id, environment, release_id, task_id, workflow,
           pool, runtime_profile, machine_preset, required_caps_json, queue_name, queue_concurrency_limit, bundles_json,
           max_attempts, retry_backoff, retry_factor, retry_initial_delay_ms, retry_max_delay_ms, retry_randomize,
-          timeout_sec, lease_duration_sec, disconnect_grace_sec, cron_expr, timezone, enabled, next_fire_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          timeout_sec, lease_duration_sec, disconnect_grace_sec, cron_expr, timezone, enabled,
+          consecutive_failures, max_consecutive_failures, paused_reason, next_fire_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
         ON CONFLICT(schedule_id) DO UPDATE SET
           workflow = excluded.workflow,
           task_id = excluded.task_id,
@@ -804,6 +828,9 @@ export class SchedulerDO {
           cron_expr = excluded.cron_expr,
           timezone = excluded.timezone,
           enabled = excluded.enabled,
+          consecutive_failures = 0,
+          max_consecutive_failures = excluded.max_consecutive_failures,
+          paused_reason = NULL,
           next_fire_ms = excluded.next_fire_ms`,
         s.id,
         tenantId,
@@ -831,6 +858,7 @@ export class SchedulerDO {
         s.cron,
         tz,
         s.enabled ? 1 : 0,
+        s.circuitBreaker?.maxConsecutiveFailures ?? null,
         nextFireMs
       );
     }
@@ -917,12 +945,12 @@ export class SchedulerDO {
       `INSERT INTO runs (
         run_id, tenant_id, project_id, environment, task_id, release_id, pool, workflow_clock,
         runtime_profile, machine_preset, required_caps_json, queue_name, queue_concurrency_limit, concurrency_key, concurrency_limit,
-        tags_json, parent_run_id, replayed_from, bundles_json, primary_region,
+        tags_json, parent_run_id, replayed_from, schedule_id, bundles_json, primary_region,
         idempotency_key, input_hash, input_ref_json, status, attempt_count, max_attempts,
         retry_backoff, retry_factor, retry_initial_delay_ms, retry_max_delay_ms, retry_randomize,
         timeout_sec, lease_duration_sec, disconnect_grace_sec, scheduled_for_ms,
         release_wait_until_ms, next_wakeup_at_ms, ticket_seq, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       runId,
       input.tenantId,
       input.projectId,
@@ -941,6 +969,7 @@ export class SchedulerDO {
       JSON.stringify(tags),
       input.parentRunId ?? null,
       input.replayedFrom ?? null,
+      input.scheduleId ?? null,
       input.bundles ? JSON.stringify(input.bundles) : null,
       input.primaryRegion,
       input.idempotencyKey,
@@ -1662,6 +1691,7 @@ export class SchedulerDO {
     leaseId: string;
     ok: boolean;
     suspend?: WorkflowWait;
+    continueAsNew?: WorkflowContinueAsNew;
     output?: PayloadRef;
     error?: StructuredTaskError;
   }): Promise<Response> {
@@ -1676,6 +1706,119 @@ export class SchedulerDO {
         return Response.json({ accepted: false, reason: "invalid_suspension" }, { status: 400 });
       }
       return this.suspendWorkflow(run, params.attemptId, params.leaseId, wait.data);
+    }
+
+    if (params.continueAsNew !== undefined) {
+      const parsedContinue = WorkflowContinueAsNewSchema.safeParse(params.continueAsNew);
+      if (run.workflow_clock === null || !params.ok || params.error || !parsedContinue.success) {
+        return Response.json({ accepted: false, reason: "invalid_continue_as_new" }, { status: 400 });
+      }
+      const checkedInput = this.checkedOutput(run, params.attemptId, parsedContinue.data.input);
+      if (!checkedInput) {
+        return Response.json({ accepted: false, reason: "invalid_continue_input" }, { status: 400 });
+      }
+      if (
+        run.status === "succeeded" &&
+        run.active_attempt_id === params.attemptId &&
+        run.active_lease_id === params.leaseId
+      ) {
+        return Response.json({
+          accepted: true,
+          deduplicated: true,
+          status: "succeeded",
+          idleHintSec: this.computeManagedIdleHintSec(),
+        });
+      }
+      if (
+        run.active_attempt_id !== params.attemptId ||
+        run.active_lease_id !== params.leaseId ||
+        run.status !== "running"
+      ) {
+        return Response.json(
+          { accepted: false, reason: "stale_lease_or_cancelled", currentStatus: run.status },
+          { status: 409 }
+        );
+      }
+
+      const now = Date.now();
+      const delayMs = parsedContinue.data.delayMs ?? 0;
+      const serializedInput = JSON.stringify(checkedInput);
+      const nextInputHash = await sha256Hex(serializedInput);
+      const shardId = parseRunId(run.run_id).shardId;
+      const contRes = await this.handleEnqueue({
+        tenantId: run.tenant_id,
+        projectId: run.project_id,
+        environment: run.environment,
+        shardId,
+        taskId: run.task_id,
+        workflow: true,
+        releaseId: run.release_id,
+        releaseReady: true,
+        pool: run.pool,
+        runtimeProfile: run.runtime_profile as RuntimeProfile,
+        machinePreset: (run.machine_preset || "basic") as MachinePreset,
+        requiredCaps: parseTagsJson(run.required_caps_json),
+        queueName: run.queue_name,
+        queueConcurrencyLimit: run.queue_concurrency_limit,
+        concurrencyKey: run.concurrency_key,
+        concurrencyLimit: run.concurrency_limit,
+        tags: parseTagsJson(run.tags_json),
+        parentRunId: run.run_id,
+        scheduleId: run.schedule_id,
+        bundles: run.bundles_json ? (JSON.parse(run.bundles_json) as StoredBundlesInfo) : null,
+        idempotencyKey: `continue:${run.run_id}`,
+        inputHash: nextInputHash,
+        inputRef: checkedInput,
+        maxAttempts: run.max_attempts,
+        retryBackoff: run.retry_backoff === "fixed" ? "fixed" : "exponential",
+        retryFactor: run.retry_factor,
+        retryInitialDelayMs: run.retry_initial_delay_ms,
+        retryMaxDelayMs: run.retry_max_delay_ms,
+        retryRandomize: run.retry_randomize !== 0,
+        timeoutSec: run.timeout_sec,
+        leaseDurationSec: run.lease_duration_sec,
+        disconnectGraceSec: run.disconnect_grace_sec,
+        scheduledForMs: delayMs > 0 ? now + delayMs : null,
+        releaseWaitTimeoutSec: 60,
+        primaryRegion: run.primary_region,
+        callbackOrigin: this.env.CONTROL_PLANE_CALLBACK_URL ?? this.callbackOrigin ?? undefined,
+        secrets: this.pendingSecrets.get(run.run_id),
+      });
+      const contBody = (await contRes.json().catch(() => null)) as { runId?: string } | null;
+      const continuedAsNewRunId = contBody?.runId ?? null;
+      const outJson = { continuedAsNewRunId };
+      const outRef: PayloadRef = {
+        kind: "inline",
+        json: outJson,
+        sizeBytes: new TextEncoder().encode(JSON.stringify(outJson)).byteLength,
+      };
+      assertRunTransition(run.status, "succeeded");
+      this.ctx.storage.sql.exec(
+        `UPDATE attempts SET status = 'succeeded', updated_at_ms = ? WHERE attempt_id = ?`,
+        now,
+        params.attemptId
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE runs
+         SET status = 'succeeded',
+             output_ref_json = ?,
+             error_json = NULL,
+             next_wakeup_at_ms = NULL,
+             updated_at_ms = ?
+         WHERE run_id = ?`,
+        JSON.stringify(outRef),
+        now,
+        run.run_id
+      );
+      this.publishRun(run.run_id, "run.succeeded");
+      await this.scheduleNextAlarm();
+      this.ctx.waitUntil(this.releaseNextWaiters(run.concurrency_key, run.queue_name));
+      return Response.json({
+        accepted: true,
+        status: "succeeded",
+        continuedAsNewRunId,
+        idleHintSec: this.computeManagedIdleHintSec(),
+      });
     }
 
     if (
@@ -1726,10 +1869,17 @@ export class SchedulerDO {
       );
 
       this.publishRun(run.run_id, "run.succeeded");
+      if (run.schedule_id) {
+        await this.notifyScheduleOutcome(run, true);
+      }
 
       await this.scheduleNextAlarm();
       this.ctx.waitUntil(this.releaseNextWaiters(run.concurrency_key, run.queue_name));
-      return Response.json({ accepted: true, status: "succeeded" });
+      return Response.json({
+        accepted: true,
+        status: "succeeded",
+        idleHintSec: this.computeManagedIdleHintSec(),
+      });
     }
 
     const errObj: StructuredTaskError = params.error ?? {
@@ -1774,7 +1924,12 @@ export class SchedulerDO {
       this.publishRun(run.run_id);
       await this.scheduleNextAlarm();
       this.ctx.waitUntil(this.releaseNextWaiters(run.concurrency_key, run.queue_name));
-      return Response.json({ accepted: true, status: "retry_wait", nextRetryMs });
+      return Response.json({
+        accepted: true,
+        status: "retry_wait",
+        nextRetryMs,
+        idleHintSec: this.computeManagedIdleHintSec(),
+      });
     }
 
     assertRunTransition(run.status, "failed");
@@ -1791,10 +1946,17 @@ export class SchedulerDO {
     );
 
     this.publishRun(run.run_id, "run.dlq");
+    if (run.schedule_id) {
+      await this.notifyScheduleOutcome(run, false);
+    }
 
     await this.scheduleNextAlarm();
     this.ctx.waitUntil(this.releaseNextWaiters(run.concurrency_key, run.queue_name));
-    return Response.json({ accepted: true, status: "failed" });
+    return Response.json({
+      accepted: true,
+      status: "failed",
+      idleHintSec: this.computeManagedIdleHintSec(),
+    });
   }
 
   private async handleCancel(runId: string): Promise<Response> {
@@ -1830,6 +1992,20 @@ export class SchedulerDO {
               headers: { "content-type": "application/json" },
               body: JSON.stringify({ runId, attemptId, leaseId }),
             })
+          );
+        } else if (run.active_runner_id === "cf-worker-executor" && this.env.WORKER_EXECUTOR) {
+          this.ctx.waitUntil(
+            this.env.WORKER_EXECUTOR.fetch("https://worker-executor.internal/cancel", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ attemptId, leaseId }),
+            }).then(async response => {
+              if (!response.ok) return;
+              const result = await response.json<{ terminated?: boolean }>().catch(() => null);
+              if (result?.terminated === true) {
+                await this.handleCancelConfirmed(runId, attemptId, leaseId);
+              }
+            }, () => {})
           );
         } else if (run.active_runner_id) {
           const instances = instanceNamespace(this.env, run.active_runner_id);
@@ -2166,9 +2342,133 @@ export class SchedulerDO {
           run.run_id
         );
         this.publishRun(run.run_id, "run.dlq");
+        if (run.schedule_id) {
+          await this.notifyScheduleOutcome(run, false);
+        }
         await this.releaseNextWaiters(run.concurrency_key, run.queue_name);
       }
     }
+  }
+
+  /**
+   * Computes an adaptive idle timeout (seconds) for Managed Cloudflare Containers:
+   * - If other managed Container work is queued or due within DEFAULT_SLEEP_AFTER_SEC, keep warm.
+   * - Otherwise sleep aggressively (`ADAPTIVE_IDLE_SLEEP_SEC`, default 10s) to stop billing immediately!
+   */
+  private computeManagedIdleHintSec(): number {
+    const defaultSec = Math.max(15, Number(this.env.DEFAULT_SLEEP_AFTER_SEC || "60"));
+    const fastSec = Math.max(5, Math.min(defaultSec, Number(this.env.ADAPTIVE_IDLE_SLEEP_SEC || "10")));
+    const horizonMs = Date.now() + defaultSec * 1_000;
+    const sql = this.ctx.storage.sql;
+
+    const queuedContainer = sql.exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM runs
+       WHERE pool IN ('cloudflare', 'worker')
+         AND runtime_profile != 'worker'
+         AND status = 'queued'`
+    ).one().n;
+    if (queuedContainer > 0) return defaultSec;
+
+    const upcomingContainer = sql.exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM runs
+       WHERE pool IN ('cloudflare', 'worker')
+         AND runtime_profile != 'worker'
+         AND status IN ('scheduled', 'retry_wait')
+         AND next_wakeup_at_ms IS NOT NULL
+         AND next_wakeup_at_ms <= ?`,
+      horizonMs
+    ).one().n;
+    if (upcomingContainer > 0) return defaultSec;
+
+    const upcomingSchedule = sql.exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM schedules
+       WHERE enabled = 1
+         AND pool IN ('cloudflare', 'worker')
+         AND runtime_profile != 'worker'
+         AND next_fire_ms IS NOT NULL
+         AND next_fire_ms <= ?`,
+      horizonMs
+    ).one().n;
+    if (upcomingSchedule > 0) return defaultSec;
+
+    return fastSec;
+  }
+
+  private async notifyScheduleOutcome(run: RunRow, ok: boolean): Promise<void> {
+    if (!run.schedule_id) return;
+    const shardId = parseRunId(run.run_id).shardId;
+    if (shardId === 0) {
+      await this.recordScheduleOutcome(run.schedule_id, ok);
+      return;
+    }
+    const sched0 = this.env.SCHEDULER_DO.get(
+      this.env.SCHEDULER_DO.idFromName(`${run.project_id}:${run.environment}:s0`)
+    );
+    await sched0.fetch("https://scheduler.internal/schedule-outcome", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scheduleId: run.schedule_id, ok }),
+    }).catch(() => {});
+  }
+
+  private async recordScheduleOutcome(scheduleId: string, ok: boolean): Promise<void> {
+    const sched = this.ctx.storage.sql
+      .exec<ScheduleRow>(`SELECT * FROM schedules WHERE schedule_id = ?`, scheduleId)
+      .toArray()[0];
+    if (!sched) return;
+
+    if (ok) {
+      if (sched.consecutive_failures > 0) {
+        this.ctx.storage.sql.exec(
+          `UPDATE schedules SET consecutive_failures = 0 WHERE schedule_id = ?`,
+          scheduleId
+        );
+      }
+      return;
+    }
+
+    const nextFailures = (sched.consecutive_failures ?? 0) + 1;
+    const limit = sched.max_consecutive_failures;
+    if (typeof limit === "number" && limit > 0 && nextFailures >= limit) {
+      this.ctx.storage.sql.exec(
+        `UPDATE schedules
+         SET consecutive_failures = ?, enabled = 0, next_fire_ms = NULL, paused_reason = 'CIRCUIT_OPEN'
+         WHERE schedule_id = ?`,
+        nextFailures,
+        scheduleId
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `UPDATE schedules SET consecutive_failures = ? WHERE schedule_id = ?`,
+        nextFailures,
+        scheduleId
+      );
+    }
+  }
+
+  private async handleResumeSchedule(scheduleId: string): Promise<Response> {
+    const sched = this.ctx.storage.sql
+      .exec<ScheduleRow>(`SELECT * FROM schedules WHERE schedule_id = ?`, scheduleId)
+      .toArray()[0];
+    if (!sched) {
+      return Response.json({ error: "SCHEDULE_NOT_FOUND" }, { status: 404 });
+    }
+    const nextFireMs = computeNextCronFireMs(sched.cron_expr, Date.now(), sched.timezone || "UTC");
+    this.ctx.storage.sql.exec(
+      `UPDATE schedules
+       SET enabled = 1, consecutive_failures = 0, paused_reason = NULL, next_fire_ms = ?
+       WHERE schedule_id = ?`,
+      nextFireMs,
+      scheduleId
+    );
+    await this.scheduleNextAlarm();
+    return Response.json({
+      scheduleId,
+      enabled: true,
+      consecutiveFailures: 0,
+      pausedReason: null,
+      nextFireMs,
+    });
   }
 
   private async dispatchQueuedRun(runId: string): Promise<void> {
@@ -2181,12 +2481,92 @@ export class SchedulerDO {
     }
 
     if (isManagedCloudflarePool(run.pool)) {
-      const isIoFastLane = run.machine_preset === "io" || run.pool === "worker";
+      // Engine 1: Native Cloudflare Workers V8 Isolate ($0 I/O wait, ~2ms cold start, zero Container wake!)
+      if (run.runtime_profile === "worker" && this.env.WORKER_EXECUTOR) {
+        const grantRes = await this.handleGrantLease({
+          runId: run.run_id,
+          runnerId: "cf-worker-executor",
+          slotId: `worker-${run.run_id}`,
+          runnerArch: "linux/amd64",
+          runnerKind: "worker",
+        });
+        if (!grantRes.ok) return;
+        const { executePayload } = (await grantRes.json()) as { executePayload: ExecutePayload };
+        const current = this.getRunRow(runId);
+        if (
+          current?.status !== "leased" ||
+          current.active_attempt_id !== executePayload.attemptId ||
+          current.active_lease_id !== executePayload.leaseId
+        ) {
+          return;
+        }
+        const secrets = executePayload.secrets ?? this.pendingSecrets.get(run.run_id);
+        const storedBundles = run.bundles_json
+          ? (JSON.parse(run.bundles_json) as StoredBundlesInfo)
+          : null;
+        const workerRes = await this.env.WORKER_EXECUTOR.fetch(
+          "https://worker-executor.internal/execute",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              executePayload,
+              secrets,
+              callbackBaseUrl: this.env.CONTROL_PLANE_CALLBACK_URL ?? this.callbackOrigin,
+              expectedBundleSha256: storedBundles?.workerSha256,
+            }),
+          }
+        ).catch(() => null);
+
+        if (workerRes && workerRes.ok) {
+          return;
+        }
+
+        // Release mismatch (older pinned release draining during rolling deploy/rollback) or missing task:
+        // gracefully release worker lease and fall back to Container using immutable R2 codeBundle!
+        if (workerRes && (workerRes.status === 409 || workerRes.status === 404)) {
+          const leased = this.getRunRow(runId);
+          if (
+            leased?.status === "leased" &&
+            leased.active_attempt_id === executePayload.attemptId &&
+            leased.active_lease_id === executePayload.leaseId
+          ) {
+            const now = Date.now();
+            this.ctx.storage.sql.exec(
+              `UPDATE attempts SET status = 'cancelled', updated_at_ms = ? WHERE attempt_id = ?`,
+              now,
+              executePayload.attemptId
+            );
+            this.ctx.storage.sql.exec(
+              `UPDATE runs
+               SET status = 'queued',
+                   attempt_count = MAX(0, attempt_count - 1),
+                   active_attempt_id = NULL,
+                   active_lease_id = NULL,
+                   active_runner_id = NULL,
+                   active_slot_id = NULL,
+                   updated_at_ms = ?
+               WHERE run_id = ?`,
+              now,
+              runId
+            );
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
+      }
+
+      // Engine 2: Managed Cloudflare Containers (full Node.js, native addons, heavy compute, or pinned fallback)
+      const isIoFastLane = run.machine_preset === "io" || run.pool === "worker" || run.runtime_profile === "worker";
       const busySlots = new Set(
         this.ctx.storage.sql
           .exec<{ active_slot_id: string | null }>(
             `SELECT active_slot_id FROM runs
-             WHERE pool IN ('cloudflare', 'worker') AND status IN ('leased', 'running', 'cancelling')`
+             WHERE pool IN ('cloudflare', 'worker')
+               AND (active_runner_id IS NULL OR active_runner_id != 'cf-worker-executor')
+               AND status IN ('leased', 'running', 'cancelling')`
           )
           .toArray()
           .map((r) => r.active_slot_id)

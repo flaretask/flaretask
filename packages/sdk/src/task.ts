@@ -5,6 +5,8 @@ import {
   type MachinePreset,
   type RetryPolicy,
   type RuntimeProfile,
+  type ScheduleCircuitBreaker,
+  type TaskRuntimeOption,
 } from "@flaretask/protocol";
 import {
   triggerAndWaitTaskById,
@@ -85,7 +87,7 @@ export interface TaskLifecycleHooks<TParsedInput, TOutput> {
 export interface TaskDefinitionOptions<TInput, TOutput>
   extends TaskLifecycleHooks<TInput, TOutput> {
   id: string;
-  runtime?: RuntimeProfile;
+  runtime?: TaskRuntimeOption;
   machine?: MachinePreset;
   /** `"cloudflare"` (default managed pool) or `"self-hosted:<poolId>"` */
   pool?: string;
@@ -117,7 +119,7 @@ export interface SchemaTaskDefinitionOptions<TSchema extends TaskSchema, TOutput
   extends TaskLifecycleHooks<TSchema["_output"], TOutput> {
   id: string;
   schema: TSchema;
-  runtime?: RuntimeProfile;
+  runtime?: TaskRuntimeOption;
   machine?: MachinePreset;
   pool?: string;
   queue?: TaskQueue;
@@ -131,7 +133,7 @@ export interface SchemaTaskDefinitionOptions<TSchema extends TaskSchema, TOutput
 }
 
 export interface TaskExplicitOverrides {
-  readonly runtime?: RuntimeProfile;
+  readonly runtime?: TaskRuntimeOption;
   readonly machine?: MachinePreset;
   readonly pool?: string;
   readonly timeoutSec?: number;
@@ -143,7 +145,7 @@ export interface DefinedTask<TInput = unknown, TOutput = unknown, TParsedInput =
   readonly __kind: "task_platform_task";
   readonly __explicit?: TaskExplicitOverrides;
   readonly id: string;
-  readonly runtime: RuntimeProfile;
+  readonly runtime: TaskRuntimeOption;
   readonly machine: MachinePreset;
   readonly pool: string;
   readonly queue?: TaskQueue;
@@ -209,14 +211,20 @@ export function task<TInput = unknown, TOutput = unknown>(
       : undefined;
 
   const defaultMachine: MachinePreset =
-    options.machine ?? (options.pool === "worker" ? "io" : "basic");
+    options.machine ?? (options.pool === "worker" || options.runtime === "worker" ? "io" : "basic");
+  const defaultRuntime: TaskRuntimeOption =
+    options.runtime ?? (options.pool === "worker" ? "worker" : "node22-slim");
   const defined: DefinedTask<TInput, TOutput, TInput> = {
     __kind: "task_platform_task",
     __explicit: {
-      ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
+      ...(options.runtime !== undefined
+        ? { runtime: options.runtime }
+        : options.pool === "worker"
+          ? { runtime: "worker" }
+          : {}),
       ...(options.machine !== undefined
         ? { machine: options.machine }
-        : options.pool === "worker"
+        : options.pool === "worker" || options.runtime === "worker"
           ? { machine: "io" }
           : {}),
       ...(options.pool !== undefined ? { pool: options.pool } : {}),
@@ -224,7 +232,7 @@ export function task<TInput = unknown, TOutput = unknown>(
       ...(options.retry !== undefined ? { retry: options.retry } : {}),
     },
     id: options.id,
-    runtime: options.runtime ?? "node22-slim",
+    runtime: defaultRuntime,
     machine: defaultMachine,
     pool: options.pool ?? "cloudflare",
     queue: options.queue,
@@ -273,15 +281,21 @@ export function schemaTask<TSchema extends TaskSchema, TOutput = unknown>(
       : undefined;
 
   const defaultSchemaMachine: MachinePreset =
-    options.machine ?? (options.pool === "worker" ? "io" : "basic");
+    options.machine ?? (options.pool === "worker" || options.runtime === "worker" ? "io" : "basic");
+  const defaultSchemaRuntime: TaskRuntimeOption =
+    options.runtime ?? (options.pool === "worker" ? "worker" : "node22-slim");
   type Definition = DefinedTask<TSchema["_input"], TOutput, TSchema["_output"]>;
   const defined: { readonly schema: TSchema } & Definition = {
     __kind: "task_platform_task",
     __explicit: {
-      ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
+      ...(options.runtime !== undefined
+        ? { runtime: options.runtime }
+        : options.pool === "worker"
+          ? { runtime: "worker" }
+          : {}),
       ...(options.machine !== undefined
         ? { machine: options.machine }
-        : options.pool === "worker"
+        : options.pool === "worker" || options.runtime === "worker"
           ? { machine: "io" }
           : {}),
       ...(options.pool !== undefined ? { pool: options.pool } : {}),
@@ -289,7 +303,7 @@ export function schemaTask<TSchema extends TaskSchema, TOutput = unknown>(
       ...(options.retry !== undefined ? { retry: options.retry } : {}),
     },
     id: options.id,
-    runtime: options.runtime ?? "node22-slim",
+    runtime: defaultSchemaRuntime,
     machine: defaultSchemaMachine,
     pool: options.pool ?? "cloudflare",
     queue: options.queue,
@@ -342,6 +356,8 @@ export type CronConfig =
       pattern: string;
       /** IANA timezone name, e.g. `"Asia/Shanghai"`, `"America/New_York"`, `"UTC"`. */
       timezone?: string;
+      /** Optional environment allow-list (e.g. `["production"]` or `["PRODUCTION"]`). */
+      environments?: string[];
     };
 
 export interface ScheduledTaskOptions<TOutput>
@@ -349,6 +365,10 @@ export interface ScheduledTaskOptions<TOutput>
   cron: CronConfig;
   /** IANA timezone (used when `cron` is a plain string). Defaults to `"UTC"`. */
   timezone?: string;
+  /** Optional environment allow-list (e.g. `["production"]`). */
+  environments?: string[];
+  /** Auto-pause this schedule after N consecutive terminal failures. */
+  circuitBreaker?: ScheduleCircuitBreaker;
 }
 
 export interface DefinedScheduledTask<TOutput = unknown>
@@ -356,6 +376,8 @@ export interface DefinedScheduledTask<TOutput = unknown>
   readonly schedule: {
     readonly cron: string;
     readonly timezone: string;
+    readonly environments?: string[];
+    readonly circuitBreaker?: ScheduleCircuitBreaker;
   };
 }
 
@@ -366,6 +388,8 @@ export const schedules = {
       (typeof options.cron === "string" ? options.timezone : options.cron.timezone) ??
       options.timezone ??
       "UTC";
+    const environments =
+      (typeof options.cron === "string" ? options.environments : options.cron.environments ?? options.environments);
 
     const base = task<ScheduledTaskPayload, TOutput>({
       ...options,
@@ -386,6 +410,8 @@ export const schedules = {
       schedule: {
         cron: cronExpr,
         timezone,
+        ...(environments && environments.length > 0 ? { environments } : {}),
+        ...(options.circuitBreaker ? { circuitBreaker: options.circuitBreaker } : {}),
       },
     };
   },

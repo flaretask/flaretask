@@ -60,6 +60,34 @@ export const publishReport = workflow({
 | `await ctx.waitForEvent<T>("paid", { timeout: "2d" })` | Suspends until your backend calls `runs.sendEvent(runId, "paid", payload)` |
 | `await ctx.waitForApproval("publish", { timeout: "24h" })` | Suspends for a boolean decision (`true` / `false`) from the Dashboard or `runs.sendEvent` |
 | `await ctx.run(childTask, input)` | Triggers a child task in the same release, frees the parent’s slot while waiting, and returns the child’s typed output (throws `WorkflowChildError` if the child fails) |
+| `return ctx.continueAsNew(nextInput, { delay? })` | Finishes the current run cleanly and atomically spawns a fresh continuation run with `nextInput` (and optional `delay`), keeping replay state tiny for multi-hour batch loops |
+
+### Multi-hour batch loops without a VPS (`ctx.continueAsNew`)
+
+Instead of looping over 10,000 database rows inside one fragile 20-hour container run, process one small page per run and hand off the cursor with **`ctx.continueAsNew()`**:
+
+```ts
+import { workflow } from "@flaretask/sdk"
+
+export const syncCatalog = workflow({
+  id: "catalog.sync-all",
+  async run(input: { cursor: string | null; processed: number }, ctx) {
+    const page = await ctx.step("fetch-page", () => fetchNextBatch(input.cursor, 100))
+    if (page.items.length === 0) {
+      return { done: true, total: input.processed }
+    }
+    await ctx.step("process-page", () => syncItems(page.items))
+
+    // Cleanly ends this run and chains the next 100 items with fresh state
+    return ctx.continueAsNew(
+      { cursor: page.nextCursor, processed: input.processed + page.items.length },
+      { delay: "5s" },
+    )
+  },
+})
+```
+
+Each segment finishes in seconds or minutes (running on Cloudflare Workers or Containers) with zero replay bloat and automatic idempotency (`continue:<runId>`).
 
 ## 3. Send approvals or webhook events from your own app
 

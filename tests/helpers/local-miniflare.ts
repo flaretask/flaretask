@@ -42,8 +42,14 @@ export interface LocalControlPlaneHarness {
  * - Never reads `~/.wrangler` or user Cloudflare credentials
  * - Cleans up all temporary files on `dispose()`
  */
+export interface CompanionWorkerSpec {
+  scriptCode: string;
+  workerSha256: string;
+}
+
 export async function startLocalControlPlane(
-  extraBindings: Record<string, string> = {}
+  extraBindings: Record<string, string> = {},
+  companionWorker?: CompanionWorkerSpec
 ): Promise<LocalControlPlaneHarness> {
   delete process.env.CLOUDFLARE_API_TOKEN;
   delete process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -136,10 +142,45 @@ export async function startLocalControlPlane(
               worker: "control-plane",
               exportName: "ManagedCapacityDO",
             },
+            ...(companionWorker
+              ? {
+                  WORKER_EXECUTOR: {
+                    type: "worker" as const,
+                    worker: "worker-executor",
+                  },
+                }
+              : {}),
             ...textBindings,
           },
         },
       },
+      ...(companionWorker
+        ? [
+            {
+              config: {
+                name: "worker-executor",
+                compatibilityDate: "2026-12-29",
+                compatibilityFlags: ["nodejs_compat"],
+                manifest: {
+                  mainModule: "worker-entry.mjs",
+                  modules: {
+                    "worker-entry.mjs": { type: "esm" as const, contents: companionWorker.scriptCode },
+                  },
+                },
+                env: {
+                  CONTROL_PLANE: {
+                    type: "worker" as const,
+                    worker: "control-plane",
+                  },
+                  FLARETASK_WORKER_SHA256: {
+                    type: "text" as const,
+                    value: companionWorker.workerSha256,
+                  },
+                },
+              },
+            },
+          ]
+        : []),
     ],
   };
 

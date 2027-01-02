@@ -6,3 +6,4 @@ export * from "./config.js";
 export * from "./task.js";
 export * from "./workflow.js";
 export * from "./client.js";
+export * from "./worker-executor.js";

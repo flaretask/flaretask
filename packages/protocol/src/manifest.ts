@@ -4,6 +4,7 @@ export const TargetArchSchema = z.enum(["linux/amd64", "linux/arm64"]);
 export type TargetArch = z.infer<typeof TargetArchSchema>;
 
 export const RuntimeProfileSchema = z.enum([
+  "worker",
   "node24-slim",
   "node22-slim",
   "node22-media",
@@ -11,11 +12,14 @@ export const RuntimeProfileSchema = z.enum([
 ]);
 export type RuntimeProfile = z.infer<typeof RuntimeProfileSchema>;
 
+/** User-facing runtime setting: `"auto"` lets the builder route I/O tasks to Workers and native/heavy tasks to Containers. */
+export type TaskRuntimeOption = RuntimeProfile | "auto";
+
 export const BundleRefSchema = z.object({
   sha256: z.string().regex(/^[a-f0-9]{64}$/, "Expected lowercase hex SHA-256"),
   r2Key: z.string().min(1),
   sizeBytes: z.number().int().nonnegative(),
-  format: z.enum(["tar.zst", "tar.gz"]).default("tar.zst"),
+  format: z.enum(["tar.zst", "tar.gz", "mjs"]).default("tar.zst"),
 });
 export type BundleRef = z.infer<typeof BundleRefSchema>;
 
@@ -59,10 +63,18 @@ export const TaskManifestEntrySchema = z.object({
   leaseDurationSec: z.number().int().min(15).max(600).default(60),
   requiredCaps: z.array(z.string()).default([]),
   concurrencyLimit: z.number().int().min(1).max(10_000).optional(),
+  /** Optional diagnostic explaining why auto-routing selected Worker vs Container. */
+  executionReason: z.string().max(256).optional(),
   // Parse the empty input through the field defaults when retry is omitted.
   retry: RetryPolicySchema.prefault({}),
 });
 export type TaskManifestEntry = z.infer<typeof TaskManifestEntrySchema>;
+
+export const ScheduleCircuitBreakerSchema = z.object({
+  /** Auto-pause this schedule after N consecutive terminal failures to stop wasted spend. */
+  maxConsecutiveFailures: z.number().int().min(1).max(100),
+});
+export type ScheduleCircuitBreaker = z.infer<typeof ScheduleCircuitBreakerSchema>;
 
 export const ScheduleManifestEntrySchema = z.object({
   id: z.string().min(1).max(128),
@@ -70,6 +82,9 @@ export const ScheduleManifestEntrySchema = z.object({
   cron: z.string().min(5),
   timezone: z.string().default("UTC"),
   enabled: z.boolean().default(true),
+  /** Optional environment allow-list (case-insensitive, e.g. ["production"]). */
+  environments: z.array(z.string().min(1).max(64)).max(16).optional(),
+  circuitBreaker: ScheduleCircuitBreakerSchema.optional(),
 });
 export type ScheduleManifestEntry = z.infer<typeof ScheduleManifestEntrySchema>;
 
@@ -90,6 +105,8 @@ export const ReleaseManifestSchema = z.object({
   /** Platform base runtime OCI image pinned by immutable sha256 digest (NEVER :latest). */
   runtimeImageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   codeBundle: BundleRefSchema,
+  /** Optional workerd-compatible ESM bundle for native Cloudflare Workers V8 Isolate execution ($0 I/O wait). */
+  workerBundle: BundleRefSchema.optional(),
   // A release can target only one architecture.
   depsBundles: z.partialRecord(TargetArchSchema, BundleRefSchema),
   tasks: z.array(TaskManifestEntrySchema).min(1),

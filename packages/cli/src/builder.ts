@@ -12,14 +12,21 @@ import {
   type ReleaseManifest,
   type RetryPolicy,
   type RuntimeProfile,
+  type ScheduleCircuitBreaker,
   type ScheduleManifestEntry,
   type TargetArch,
   type TaskManifestEntry,
+  type TaskRuntimeOption,
 } from "@flaretask/protocol";
 import { extractArchiveToDirectory, packDirectoryToArchive } from "@flaretask/protocol/archive";
 import type { TaskExplicitOverrides, TaskRetryDefaults } from "@flaretask/sdk";
 import { findConfigFile, loadProjectConfig } from "./config-loader.js";
 import { computeCodeHashForFiles, scanProjectTasks, type ScanResult } from "./scanner.js";
+import {
+  analyzeTaskWorkerCompatibility,
+  buildCompanionWorkerBundle,
+  resolveTaskExecutionTarget,
+} from "./worker-router.js";
 
 /**
  * Default platform base runtime image digest (immutable sha256; NEVER :latest).
@@ -36,7 +43,8 @@ export interface BuildProjectOptions {
   releaseId?: string;
   commitSha?: string;
   dirs?: string[];
-  runtimeProfile?: RuntimeProfile;
+  runtimeProfile?: TaskRuntimeOption;
+  containerRuntime?: Exclude<RuntimeProfile, "worker">;
   external?: string[];
   includeFiles?: string[];
   excludeEntry?: string;
@@ -55,6 +63,8 @@ export interface BuildArtifactOutput {
   manifest: ReleaseManifest;
   codeArchivePath: string;
   codeArchiveBuffer: Buffer;
+  workerBundlePath?: string;
+  workerBundleBuffer?: Buffer;
   depsArchivePath: string;
   depsArchiveBuffer: Buffer;
   depsArchivesByArch?: Partial<Record<TargetArch, Buffer>>;
@@ -319,7 +329,8 @@ interface ExtractedTaskMeta {
   id: string;
   workflow?: boolean;
   exportName: string;
-  runtime: RuntimeProfile;
+  sourceFile: string;
+  runtime: TaskRuntimeOption;
   machine: MachinePreset;
   pool: string;
   queueName?: string;
@@ -331,7 +342,12 @@ interface ExtractedTaskMeta {
   hasConcurrencyKey?: boolean;
   retry: TaskManifestEntry["retry"];
   explicit?: TaskExplicitOverrides;
-  schedule: { cron: string; timezone: string } | null;
+  schedule: {
+    cron: string;
+    timezone: string;
+    environments?: string[];
+    circuitBreaker?: ScheduleCircuitBreaker;
+  } | null;
 }
 
 function mergeRetryPolicy(
@@ -490,18 +506,22 @@ export async function buildProjectRelease(
     const absWorker = path.resolve(projectRoot, tf.relativePath).split(path.sep).join("/");
     return `import * as mod_${idx} from ${JSON.stringify(absWorker)};`;
   });
+  const moduleEntries = effectiveFiles.map((tf, idx) => {
+    const absWorker = path.resolve(projectRoot, tf.relativePath).split(path.sep).join("/");
+    return `{ mod: mod_${idx}, sourceFile: ${JSON.stringify(absWorker)} }`;
+  });
   const syntheticSource = `
 ${importLines.join("\n")}
 
-const __modules = [${effectiveFiles.map((_, idx) => `mod_${idx}`).join(", ")}];
+const __modules = [${moduleEntries.join(", ")}];
 export const __tasks = new Map();
-for (const mod of __modules) {
+for (const { mod, sourceFile } of __modules) {
   for (const [exportName, val] of Object.entries(mod)) {
     if (val && typeof val === "object" && val.__kind === "task_platform_task" && typeof val.id === "string") {
       if (__tasks.has(val.id)) {
         throw new Error("Duplicate task IDs found: " + val.id);
       }
-      __tasks.set(val.id, { ...val, __exportName: exportName });
+      __tasks.set(val.id, { ...val, __exportName: exportName, __sourceFile: sourceFile });
     }
   }
 }
@@ -513,6 +533,7 @@ export function listTaskMetadata() {
     id: t.id,
     workflow: t.workflow === true ? true : undefined,
     exportName: t.__exportName,
+    sourceFile: t.__sourceFile,
     runtime: t.runtime,
     machine: t.machine ?? "basic",
     pool: t.pool,
@@ -685,37 +706,134 @@ export function listTaskMetadata() {
   // Keep scan.allTaskIds aligned with runtime smoke discovery (covers helper-wrapped tasks too!)
   scan.allTaskIds = [...new Set([...scan.allTaskIds, ...metas.map((m) => m.id)])].sort();
 
+  const externalPkgSet = new Set(externalPackages);
+  const containerRuntime: Exclude<RuntimeProfile, "worker"> =
+    options.containerRuntime ??
+    (options.runtimeProfile && options.runtimeProfile !== "auto" && options.runtimeProfile !== "worker"
+      ? options.runtimeProfile
+      : config.containerRuntime);
+  const projectDefaultRuntime: TaskRuntimeOption =
+    options.runtimeProfile ?? config.runtime;
+
+  const taskSourceById = new Map<string, string>();
+  const explicitWorkerTaskIds = new Set<string>();
+
   const tasks: TaskManifestEntry[] = metas.map((m) => {
     const exp = m.explicit;
+    taskSourceById.set(m.id, m.sourceFile);
+    const effectivePool = exp ? (exp.pool ?? config.pool) : (m.pool ?? config.pool);
+    const effectiveTimeout = exp
+      ? (exp.timeoutSec ?? TaskManifestEntrySchema.shape.timeoutSec.parse(config.maxDurationSec))
+      : m.timeoutSec;
+    const baseMachine = exp ? (exp.machine ?? config.machine) : (m.machine ?? config.machine);
+    const requestedRuntime: TaskRuntimeOption =
+      exp?.runtime !== undefined
+        ? exp.runtime
+        : projectDefaultRuntime;
+
+    if (requestedRuntime === "worker") {
+      explicitWorkerTaskIds.add(m.id);
+    }
+
+    const compat =
+      requestedRuntime === "worker" || requestedRuntime === "auto"
+        ? analyzeTaskWorkerCompatibility({
+            taskSourceAbs: m.sourceFile,
+            metafile: buildResult.metafile,
+            externalPackages: externalPkgSet,
+            autoExternalizedNativePackages: autoExternalized,
+          })
+        : { compatible: false, blockers: [] };
+
+    const routed = resolveTaskExecutionTarget({
+      taskId: m.id,
+      requestedRuntime,
+      containerRuntime,
+      pool: effectivePool,
+      machine: baseMachine,
+      explicitMachine: exp?.machine !== undefined,
+      timeoutSec: effectiveTimeout,
+      compat,
+    });
+
     return {
       id: m.id,
       ...(m.workflow && { workflow: true }),
       entrypoint: "entry.mjs",
       exportName: m.exportName,
-      runtime: exp ? (exp.runtime ?? config.runtime) : (m.runtime ?? config.runtime),
-      machine: exp ? (exp.machine ?? config.machine) : (m.machine ?? config.machine),
-      pool: exp ? (exp.pool ?? config.pool) : (m.pool ?? config.pool),
+      runtime: routed.runtime,
+      machine: routed.machine,
+      pool: effectivePool,
       queueName: m.queueName,
       queueConcurrencyLimit: m.queueConcurrencyLimit,
-      timeoutSec: exp
-        ? (exp.timeoutSec ?? TaskManifestEntrySchema.shape.timeoutSec.parse(config.maxDurationSec))
-        : m.timeoutSec,
+      timeoutSec: effectiveTimeout,
       leaseDurationSec: m.leaseDurationSec,
       requiredCaps: m.requiredCaps,
       concurrencyLimit: m.concurrencyLimit,
+      ...(requestedRuntime === "auto" || routed.runtime === "worker"
+        ? { executionReason: routed.reason }
+        : {}),
       retry: exp ? mergeRetryPolicy(config.retries.default, exp.retry) : m.retry,
     };
   });
 
+  // 4b. Compile Companion Cloudflare Worker bundle if any tasks routed to native Workers V8 Isolate
+  let workerBundlePath: string | undefined;
+  let workerBundleBuffer: Buffer | undefined;
+  let workerBundleRef: BundleRef | undefined;
+
+  const workerTasks = tasks.filter((t) => t.runtime === "worker");
+  if (workerTasks.length > 0) {
+    try {
+      const builtWorker = await buildCompanionWorkerBundle({
+        projectRoot,
+        buildRoot,
+        releaseId,
+        workerTasks: workerTasks.map((t) => ({
+          id: t.id,
+          sourceFileAbs: taskSourceById.get(t.id)!,
+        })),
+        tsconfigPath,
+      });
+      workerBundlePath = builtWorker.bundlePath;
+      workerBundleBuffer = builtWorker.bundleBuffer;
+      workerBundleRef = {
+        sha256: builtWorker.sha256,
+        r2Key: `tenants/artifacts/worker/${builtWorker.sha256}.mjs`,
+        sizeBytes: builtWorker.bundleBuffer.byteLength,
+        format: "mjs",
+      };
+    } catch (workerBuildErr) {
+      if (explicitWorkerTaskIds.size > 0) {
+        throw workerBuildErr;
+      }
+      // Auto-routed tasks safely fall back to Container if workerd bundling fails
+      const reason = workerBuildErr instanceof Error ? workerBuildErr.message : String(workerBuildErr);
+      warnings.push(`Worker bundle fallback to Container (${containerRuntime}): ${reason}`);
+      for (const t of workerTasks) {
+        t.runtime = containerRuntime;
+        t.executionReason = `auto:container (workerd bundle fallback)`;
+      }
+    }
+  }
+
+  const normalizedEnv = options.environment.toLowerCase();
   const schedules: ScheduleManifestEntry[] = metas
     .filter((m) => m.schedule !== null)
-    .map((m) => ({
-      id: `sched_${m.id}`,
-      taskId: m.id,
-      cron: m.schedule!.cron,
-      timezone: m.schedule!.timezone,
-      enabled: true,
-    }));
+    .map((m) => {
+      const envs = m.schedule!.environments;
+      const envAllowed =
+        !envs || envs.length === 0 || envs.some((e) => e.toLowerCase() === normalizedEnv);
+      return {
+        id: `sched_${m.id}`,
+        taskId: m.id,
+        cron: m.schedule!.cron,
+        timezone: m.schedule!.timezone,
+        enabled: envAllowed,
+        ...(envs && envs.length > 0 ? { environments: envs } : {}),
+        ...(m.schedule!.circuitBreaker ? { circuitBreaker: m.schedule!.circuitBreaker } : {}),
+      };
+    });
 
   // 5. Pack deterministic POSIX `.tar.gz` `codeBundle` and architecture-aware `depsBundle` archives
   const codeArchive = packDirectoryToArchive(codeStageDir);
@@ -770,7 +888,10 @@ export function listTaskMetadata() {
     format: "tar.gz",
   });
 
-  const runtimeProfile = options.runtimeProfile ?? tasks[0]?.runtime ?? config.runtime;
+  const firstContainerRuntime = tasks.find((t) => t.runtime !== "worker")?.runtime;
+  const runtimeProfile: RuntimeProfile =
+    firstContainerRuntime ??
+    (tasks[0]?.runtime ?? (config.runtime === "auto" ? config.containerRuntime : config.runtime));
   const manifest: ReleaseManifest = {
     schemaVersion: 2,
     releaseId,
@@ -788,6 +909,7 @@ export function listTaskMetadata() {
       sizeBytes: codeArchive.sizeBytes,
       format: "tar.gz",
     },
+    ...(workerBundleRef ? { workerBundle: workerBundleRef } : {}),
     depsBundles: {
       "linux/amd64": makeDepRef("amd64", depsAmd64),
       "linux/arm64": makeDepRef("arm64", depsArm64),
@@ -805,6 +927,7 @@ export function listTaskMetadata() {
     manifest,
     codeArchivePath,
     codeArchiveBuffer: codeArchive.buffer,
+    ...(workerBundlePath ? { workerBundlePath, workerBundleBuffer } : {}),
     depsArchivePath,
     depsArchiveBuffer: depsAmd64.buffer,
     depsArchivesByArch,

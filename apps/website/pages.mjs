@@ -140,8 +140,8 @@ export function front(zh) {
  <a class="version" href="#how-it-works">${cloudMark}${t("Open-source background jobs for TypeScript", "开源 TypeScript 后台任务平台")} ${icon("ArrowDown", 14)}</a>
  <h1>${t("You write the tasks.", "你来写任务，")}<br><em>${t("Cloudflare runs them.", "Cloudflare 来运行。")}</em></h1>
  <p>
-   <span>${serviceLink("workers", "Cloudflare Workers", "hero-workers", cloudMark)}${t(" schedule them.", " 负责任务调度。")}</span>
-   <span>${serviceLink("containers", "Cloudflare Containers", "hero-containers", containerMark)}${t(" run them in parallel.", " 并行执行任务。")}</span>
+   <span>${serviceLink("workers", "Cloudflare Workers", "hero-workers", cloudMark)}${t(" schedule & run I/O tasks ($0 wait).", " 负责调度并直跑 I/O 任务（等待零计费）。")}</span>
+   <span>${serviceLink("containers", "Cloudflare Containers", "hero-containers", containerMark)}${t(" run heavy & native Node.js jobs.", " 并行运行原生依赖与重计算任务。")}</span>
    <span>${fire}${t("We handle retries, workflows, and monitoring.", "我们负责重试、工作流和监控。")}</span>
  </p>
  <strong class="hero-benefit">
@@ -161,10 +161,10 @@ export function front(zh) {
  <div class="poolgrid"><div class="poolopts">${[
    [
      "Cloud",
-     "Cloudflare Containers",
+     t("Cloudflare Dual-Engine", "Cloudflare 双引擎"),
      t(
-       "The default. Run tasks on Cloudflare without managing servers.",
-       "默认在 Cloudflare 上执行任务，无需自备服务器。",
+       "The default. I/O tasks run in Workers ($0 wait); heavy & native jobs wake Containers.",
+       "默认方案：I/O 任务直跑 Workers（等待零计费），原生与重计算任务自动唤醒容器。",
      ),
    ],
    [
@@ -218,6 +218,14 @@ function limitRows(zh) {
   const { t } = loc(zh)
   return [
     [
+      t("Dual-Engine routing (runtime: \"auto\")", "双引擎自动路由（runtime: \"auto\"）"),
+      "Workers + Containers",
+      t(
+        "Pure I/O tasks (≤15m, fetch/API/AI) run in Workers V8 Isolates ($0 I/O wait); native addons, child processes, or >15m jobs auto-route to Containers.",
+        "纯 I/O 任务（≤15 分钟，API/AI/Webhook）直跑 Workers 隔离体，等待响应零计费；原生模块、子进程或 >15 分钟任务自动走容器。",
+      ),
+    ],
+    [
       t("Inline input / output payload", "内联入参 / 返回值上限"),
       "128 KB",
       t(
@@ -234,11 +242,11 @@ function limitRows(zh) {
       ),
     ],
     [
-      t("Parallel managed containers", "默认并行容器槽位"),
-      t("4 slots (--cap N)", "4 台（--cap 可调）"),
+      t("Managed containers & sleep", "托管容器与自适应休眠"),
+      t("4 slots · 10s idle", "4 台 · 10 秒休眠"),
       t(
-        'Scale with <code>npm run deploy -- --cap N</code>; <code>machine: "io"</code> runs 16 concurrent I/O jobs per MicroVM.',
-        '可通过 <code>npm run deploy -- --cap N</code> 调整；<code>machine: "io"</code> 单容器复用 16 个轻量并发。',
+        'Scale with <code>--cap N</code>; <code>lite</code> (1/16 vCPU) & <code>io</code> (16 concurrent jobs) cut spend, and idle VMs sleep after 10s.',
+        '支持 <code>--cap N</code> 扩缩；提供 <code>lite</code>（1/16 vCPU）与 <code>io</code>（单机 16 并发）档位，队列空时 10 秒自动休眠。',
       ),
     ],
     [
@@ -289,17 +297,17 @@ export function limitsSection(zh) {
     ],
     [
       t("COST", "成本控制"),
-      t("Sleep-to-zero containers", "闲时休眠 · 零空转费"),
+      t("$0 I/O wait + adaptive sleep", "I/O 等待零计费 · 10 秒休眠"),
       t(
-        'Idle Cloudflare Containers sleep after 60s (0 idle compute) and wake in ~1–2s. Use <code>machine: "io"</code> to multiplex 16 I/O jobs per VM.',
-        'Cloudflare 容器闲置 60 秒自动休眠（0 计算费），来任务 1–2 秒唤醒；I/O 任务支持 <code>machine: "io"</code> 单机 16 并发。',
+        '<code>runtime: "auto"</code> runs I/O tasks in Cloudflare Workers (CPU-only billing, $0 wall-clock wait). Containers wake on demand and sleep after 10s when idle.',
+        '开启 <code>runtime: "auto"</code> 后，I/O 任务直跑 Workers（仅按 CPU 计费，等待外部接口不花钱）；容器按需唤醒，闲置 10 秒自动休眠。',
       ),
     ],
   ]
   const boundaries = [
     t(
-      "Cold start latency: waking a sleeping container typically takes 1–2s—built for async jobs, not <50ms synchronous API responses.",
-      "冷启动延迟：容器休眠后首次唤醒通常需要 1–2 秒，适合异步任务，不适合要求 <50ms 同步响应的在线请求路径。",
+      "Cold start latency: Worker-routed I/O tasks start in milliseconds; waking a sleeping Container typically takes 1–2s (built for async jobs, not <50ms sync APIs).",
+      "冷启动延迟：路由到 Workers 的 I/O 任务为毫秒级启动；唤醒休眠中的容器通常需要 1–2 秒（适合异步任务，不适合 <50ms 同步接口）。",
     ),
     t(
       "Maturity: verified end-to-end on live Cloudflare accounts; multi-month soak tests and automated cross-region DR drills are still underway.",
@@ -380,20 +388,20 @@ npm run remove`
       `retry: {\n  maxAttempts: 4,\n  initialDelayMs: 1000,\n}`,
     ],
     [
-      t("Timezone cron", "时区定时（Cron）"),
-      t("Native IANA timezone schedules with automatic DST handling.", "原生 IANA 时区支持，告别 UTC 夏令时偏移踩坑。"),
-      `cron: {\n  pattern: "0 9 * * *",\n  timezone: "Asia/Shanghai",\n}`,
+      t("Timezone cron & circuit breaker", "时区定时与熔断保护"),
+      t("Native IANA timezones, environment filters, and auto-pause after consecutive failures.", "原生 IANA 时区、按环境启用过滤，连续失败自动熔断止损。"),
+      `cron: {\n  pattern: "0 9 * * *",\n  timezone: "Asia/Shanghai",\n},\ncircuitBreaker: { maxConsecutiveFailures: 5 }`,
     ],
     [
-      t("Durable workflows", "持久化工作流（Workflow）"),
-      t("<code>ctx.step</code> checkpoints results; <code>waitForApproval</code> sleeps at zero compute cost.", "<code>ctx.step</code> 存检查点，<code>waitForApproval</code> 休眠零算力消耗。"),
-      `const ok = await ctx.waitForApproval(\n  "publish",\n  { timeout: "24h" },\n)`,
+      t("Durable workflows & continueAsNew", "持久化工作流与分段续跑"),
+      t("<code>ctx.step</code> checkpoints results; <code>continueAsNew</code> chains long loops with fresh history.", "<code>ctx.step</code> 存检查点；<code>continueAsNew</code> 原子续跑长循环且零内存膨胀。"),
+      `if (cursor) {\n  return ctx.continueAsNew(\n    { cursor },\n    { delay: "1s" },\n  )\n}`,
     ],
   ]
   return `<main class="doc-shell guide-page" id="main">
   <button id="contents" aria-expanded="false" aria-controls="sidebar">${icon("PanelLeft")} ${t("On this page", "一页通目录")} ${icon("ChevronDown", 15)}</button>
   <aside id="sidebar" class="guide-sidebar">
-    <a class="doc-home" href="${doc()}">${icon("BookOpenText", 20)} ${t("5-Min Guide", "5 分钟一页通")}<small>v0.3.2</small></a>
+    <a class="doc-home" href="${doc()}">${icon("BookOpenText", 20)} ${t("5-Min Guide", "5 分钟一页通")}<small>v0.4.0</small></a>
     <section>
       <h3>${t("Jump to section", "快速跳转")}</h3>
       ${nav.map(([id, label], i) => `<a href="#${id}"${i === 0 ? ' class="active"' : ""}>${label}</a>`).join("")}
@@ -411,7 +419,7 @@ npm run remove`
     <h1>${t("Everything in FlareTask, on one page.", "一页读完 FlareTask 全貌。")}</h1>
     <p class="guide-lead">${t("From your first local run to Cloudflare production deploy, durable workflows, self-hosted GPUs, and engineering limits—without clicking through 27 pages.", "不用在 27 篇文档间来回翻页。这一页带你从第一条命令一路看到生产部署、工作流、自有服务器扩展和工程边界。")}</p>
     <div class="guide-pills">
-      <span>v0.3.2</span>
+      <span>v0.4.0</span>
       <span>Node.js 24 (SDK ≥ 20)</span>
       <span>${t("No Docker required", "免安装 Docker")}</span>
       <span>${t("0 idle server spend", "0 闲置服务器费用")}</span>
@@ -459,8 +467,8 @@ npm run remove`
     </section>
 
     <section class="guide-sec" id="g-deploy">
-      <h2><span class="snum">06</span>${t("Deploy to your own Cloudflare in one command", "一条命令部署到你自己的 Cloudflare")}</h2>
-      <p>${t("Signs in, creates Workers + Containers + D1 + R2 + Queues, verifies <code>21 × 2 = 42</code> on the cloud, and promotes live.", "自动完成授权与资源创建，云端跑通 <code>21 × 2 = 42</code> 算术自检后才切流量，试用完可一键清理。")}</p>
+      <h2><span class="snum">06</span>${t("Deploy Dual-Engine to your own Cloudflare", "一条命令部署双引擎到你自己的 Cloudflare")}</h2>
+      <p>${t("Signs in, provisions Workers + Companion Executor + Containers + D1 + R2 + Queues, verifies <code>21 × 2 = 42</code> on the cloud, and promotes live. Set <code>runtime: \"auto\"</code> in <code>task.config.ts</code> to route I/O tasks to Workers automatically.", "自动完成授权与全套资源创建（含 I/O 伴生 Worker 与按需容器），云端跑通 <code>21 × 2 = 42</code> 算术自检后切流量。在 <code>task.config.ts</code> 配 <code>runtime: \"auto\"</code> 即可开启双引擎自动路由。")}</p>
       ${codeBlock(deployCmd, "sh", zh)}
     </section>
 
@@ -492,7 +500,7 @@ export function documentation(zh, slug, src) {
   const { html, toc } = article(src, zh)
   const group = pages.find((p) => p[2].some((x) => x[0] === slug))[zh ? 1 : 0]
   return `<main class="doc-shell" id="main"><button id="contents" aria-expanded="false" aria-controls="sidebar">${icon("PanelLeft")} ${t("Documentation", "文档目录")} ${icon("ChevronDown", 15)}</button>
- <aside id="sidebar"><a class="doc-home" href="${doc()}">${icon("BookOpenText", 20)} ${t("Documentation", "开发文档")}<small>v0.3</small></a>
+ <aside id="sidebar"><a class="doc-home" href="${doc()}">${icon("BookOpenText", 20)} ${t("Documentation", "开发文档")}<small>v0.4</small></a>
  ${pages.map(([en, cn, links]) => `<section><h3>${t(en, cn)}</h3>${links.map(([s]) => `<a href="${doc(s)}" ${s === slug ? 'aria-current="page"' : ""}>${label(s)}</a>`).join("")}</section>`).join("")}</aside>
  <article><div class="crumb">${esc(group)} ${icon("ChevronRight", 14)} ${esc(label(slug))}</div>${html}
  ${overview ? `<div class="doc-links">${["quickstart", "deploy", "customize", "connect"].map((s, j) => `<a href="${doc(s)}">${icon(["Zap", "Cloud", "Pencil", "Code"][j], 22)} ${label(s)} ${icon("ArrowUpRight", 16)}</a>`).join("")}</div>` : ""}
@@ -558,7 +566,9 @@ export function examples(zh) {
 }
 export function changes(zh) {
   const { doc, t } = loc(zh)
-  return `<main id="main" class="wrap subpage changes"><div class="eyebrow">${icon("History")} ${t("Changelog", "更新日志")}</div><h1>${t("What’s new", "最新动态")}</h1><div class="entry"><div><b><a href="https://github.com/flaretask/flaretask/releases/tag/v0.3.2">v0.3.2 ${icon("ArrowUpRight", 14)}</a></b><time datetime="2027-01-02">${t("January 2, 2027", "2027 年 1 月 2 日")}</time></div><article><h2>${t("Clean npm scaffolding & zero-config local CLI", "更清爽的 npm 脚手架与零配置本地 CLI")}</h2>
+  return `<main id="main" class="wrap subpage changes"><div class="eyebrow">${icon("History")} ${t("Changelog", "更新日志")}</div><h1>${t("What’s new", "最新动态")}</h1><div class="entry"><div><b><a href="https://github.com/flaretask/flaretask/releases/tag/v0.4.0">v0.4.0 ${icon("ArrowUpRight", 14)}</a></b><time datetime="2027-01-02">${t("January 2, 2027", "2027 年 1 月 2 日")}</time></div><article><h2>${t("Cloudflare Dual-Engine: $0 I/O wait on Workers + on-demand Containers", "Cloudflare 双引擎：I/O 直跑 Workers 等待零计费 + 容器按需承接重计算")}</h2>
+ <p>${t('Set <code>runtime: "auto"</code> in <code>task.config.ts</code> to let FlareTask statically route pure I/O tasks (≤15m, API/AI/webhooks) into a native Companion Cloudflare Worker over private Service Bindings with $0 wall-clock I/O wait, while native addons, <code>child_process</code>, and long-running jobs automatically run in Cloudflare Containers. Also introduces Adaptive Idle Sleep (10s), the <code>lite</code> container tier, <code>ctx.continueAsNew()</code> workflow chaining, and Schedule Circuit Breakers.', '在 <code>task.config.ts</code> 开启 <code>runtime: "auto"</code> 后，FlareTask 会在构建期按任务文件依赖图自动分流：纯 I/O 任务（≤15 分钟、API/AI/Webhook）直跑原生 Cloudflare 伴生 Worker，等待外部响应零计费；原生依赖、<code>child_process</code> 或长任务自动走容器。同步新增 10 秒自适应休眠、<code>lite</code> 轻量档位、工作流 <code>ctx.continueAsNew()</code> 分段续跑与定时任务熔断器。')}</p>
+ <a class="btn primary" href="${doc("concepts")}">${t("Read Dual-Engine guide", "查看双引擎原理")} ${icon("ArrowRight")}</a></article></div><div class="entry"><div><b><a href="https://github.com/flaretask/flaretask/releases/tag/v0.3.2">v0.3.2 ${icon("ArrowUpRight", 14)}</a></b><time datetime="2027-01-02">${t("January 2, 2027", "2027 年 1 月 2 日")}</time></div><article><h2>${t("Clean npm scaffolding & zero-config local CLI", "更清爽的 npm 脚手架与零配置本地 CLI")}</h2>
  <p>${t("<code>npm create flaretask@latest</code> now installs <code>@flaretask/*</code> cleanly from npm by default without copying vendored <code>packages/</code> directories. CLI commands like <code>runs list</code> and <code>logs</code> automatically discover running local dev servers and <code>.env.local</code> files, and unwrap structured JSON logs for terminal readability.", "<code>npm create flaretask@latest</code> 现已默认直接从 npm 安装干净的 <code>@flaretask/*</code> 依赖，不再向用户仓库复制编译后的 <code>packages/</code> 目录。<code>runs list</code>、<code>logs</code> 等 CLI 命令支持自动发现运行中的本地开发服务与 <code>.env.local</code>，并自动解包结构化日志以便终端阅读。")}</p>
  <a class="btn primary" href="${doc("quickstart")}">${t("Quickstart", "快速入门")} ${icon("ArrowRight")}</a></article></div><div class="entry"><div><b><a href="https://github.com/flaretask/flaretask/releases/tag/v0.3.1">v0.3.1 ${icon("ArrowUpRight", 14)}</a></b><time datetime="2027-01-02">${t("January 2, 2027", "2027 年 1 月 2 日")}</time></div><article><h2>${t("Guided Cloudflare deployment without Docker", "无需 Docker 的一键引导部署")}</h2>
  <p>${t("Deploy from a starter project with <code>npm run deploy</code>. FlareTask signs in with Cloudflare, provisions isolated resources with parallel container capacity, verifies a live run, and adds <code>dashboard</code>, <code>env</code> and <code>remove</code> commands. The client SDK now installs cleanly on Node.js 20+ servers.", "在入门项目中直接运行 <code>npm run deploy</code> 即可完成 Cloudflare 授权、并行容器资源创建与云端实测验证，并新增 <code>dashboard</code>、<code>env</code> 和 <code>remove</code> 命令。客户端 SDK 现已兼容 Node.js 20+ 业务服务端。")}</p>

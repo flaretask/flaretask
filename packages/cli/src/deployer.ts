@@ -210,6 +210,20 @@ export async function publishBuiltRelease(
   });
   built.manifest.codeBundle.r2Key = codeUploadMeta.r2Key;
 
+  if (built.manifest.workerBundle && built.workerBundleBuffer) {
+    const workerUploadMeta = await uploadReleaseBundle({
+      apiUrl,
+      authHeaders,
+      kind: "worker",
+      sha256: built.manifest.workerBundle.sha256,
+      buffer: built.workerBundleBuffer,
+      fetchImpl,
+      multipartThresholdBytes,
+      multipartPartBytes,
+    });
+    built.manifest.workerBundle.r2Key = workerUploadMeta.r2Key;
+  }
+
   for (const arch of ["linux/amd64", "linux/arm64"] as const) {
     const depRef = built.manifest.depsBundles[arch];
     if (!depRef) continue;

@@ -17,6 +17,8 @@ export interface ChildExecutionResult {
   ok: boolean;
   /** The invocation yielded. Its run is still live, with no terminal output. */
   suspend?: WorkflowWait;
+  /** The workflow requested an atomic continuation run with fresh replay state. */
+  continueAsNew?: { input: unknown; delayMs?: number };
   output?: unknown;
   error?: StructuredTaskError;
   exitCode: number | null;
@@ -159,7 +161,7 @@ export function spawnIsolatedAttempt(opts: RunIsolatedAttemptOptions): RunningAt
   child.stdin?.on("error", (err) => { processError ??= err; });
   child.stdin?.end(JSON.stringify(envelope));
 
-  type AttemptResult = Pick<ChildExecutionResult, "ok" | "output" | "error" | "suspend">;
+  type AttemptResult = Pick<ChildExecutionResult, "ok" | "output" | "error" | "suspend" | "continueAsNew">;
   let result: AttemptResult | undefined;
   child.on("message", (message: { type?: string; result?: AttemptResult }) => {
     if (message?.type === "attempt-result") result = message.result;
@@ -249,6 +251,17 @@ export function spawnIsolatedAttempt(opts: RunIsolatedAttemptOptions): RunningAt
             return;
           }
           resolve({ ok: true, suspend: wait.data, exitCode, killedByCancel: false });
+          return;
+        }
+        if (result.continueAsNew !== undefined) {
+          if (!result.ok || opts.payload.workflowResumes === undefined) {
+            resolve({
+              ok: false, exitCode, killedByCancel: false,
+              error: { code: "INVALID_WORKFLOW_CONTINUE", message: "Invalid continueAsNew request", retryable: false },
+            });
+            return;
+          }
+          resolve({ ok: true, continueAsNew: result.continueAsNew, exitCode, killedByCancel: false });
           return;
         }
         resolve({ ...result, exitCode, killedByCancel: false });

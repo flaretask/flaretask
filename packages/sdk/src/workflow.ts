@@ -21,7 +21,12 @@ export interface WorkflowEventOptions {
   timeout?: DurationInput;
 }
 
-export interface WorkflowContext extends TaskContext {
+export interface ContinueAsNewOptions {
+  /** Optional delay before starting the next chained run (e.g. `"30s"`, `"5m"`, or ms). */
+  delay?: DurationInput;
+}
+
+export interface WorkflowContext<TInput = unknown> extends TaskContext {
   readonly step: WorkflowSteps;
   /** Release the execution slot for a duration, such as "30m" or 30 seconds. */
   sleep(duration: DurationInput): Promise<void>;
@@ -33,11 +38,16 @@ export interface WorkflowContext extends TaskContext {
   waitForApproval(name: string, options?: WorkflowEventOptions): Promise<boolean>;
   /** Run a task from this release. Resume with its output or throw WorkflowChildError. */
   run<T extends AnyDefinedTask>(child: T, input: TaskPayload<T>): Promise<TaskOutput<T>>;
+  /**
+   * Finish this run cleanly and atomically spawn a fresh continuation run with `nextInput`,
+   * keeping replay state tiny for multi-hour batch loops.
+   */
+  continueAsNew(nextInput: TInput, options?: ContinueAsNewOptions): Promise<never>;
 }
 
 export interface WorkflowDefinitionOptions<TInput, TOutput>
   extends Omit<TaskDefinitionOptions<TInput, TOutput>, "run"> {
-  run(input: TInput, ctx: WorkflowContext): Promise<TOutput>;
+  run(input: TInput, ctx: WorkflowContext<TInput>): Promise<TOutput>;
 }
 
 export interface DefinedWorkflow<TInput = unknown, TOutput = unknown, TParsedInput = TInput>
@@ -45,10 +55,12 @@ export interface DefinedWorkflow<TInput = unknown, TOutput = unknown, TParsedInp
   readonly workflow: true;
 }
 
-// Never serialize this marker as a task output. A compatible executor intercepts it
-// in the child process before invoking success hooks or sending the result over IPC.
+// Never serialize these markers as a task output. A compatible executor intercepts them
+// before invoking success hooks or sending the result over IPC / HTTP.
 const SUSPEND = Symbol.for("@flaretask/workflow/suspend");
+const CONTINUE_AS_NEW = Symbol.for("@flaretask/workflow/continue-as-new");
 type Suspension = { [SUSPEND]: WorkflowWait };
+type Continuation = { [CONTINUE_AS_NEW]: { input: unknown; delayMs?: number } };
 
 // Detect a replay that now asks for a different input without storing the payload twice.
 async function childInputDigest(input: unknown): Promise<string> {
@@ -61,7 +73,7 @@ async function execute<Input, Output>(
   run: WorkflowDefinitionOptions<Input, Output>["run"],
   input: Input,
   ctx: TaskContext
-): Promise<Output | Suspension> {
+): Promise<Output | Suspension | Continuation> {
   const runtime = getTaskRuntime();
   if (!runtime?.workflowResumes || !runtime.attemptToken || !runtime.controlPlaneUrl) {
     throw new AbortTaskRunError("This workflow needs a FlareTask runner with workflow support.", {
@@ -73,9 +85,9 @@ async function execute<Input, Output>(
   let position = 0;
   let busy = false;
   let interrupted = false;
-  let pause!: (reason: Suspension) => void;
+  let pause!: (reason: Suspension | Continuation) => void;
   let fail!: (err: Error) => void;
-  const boundary = new Promise<Suspension>((resolve, reject) => {
+  const boundary = new Promise<Suspension | Continuation>((resolve, reject) => {
     pause = resolve;
     fail = reject;
   });
@@ -165,7 +177,7 @@ async function execute<Input, Output>(
     });
   }
 
-  const context: WorkflowContext = {
+  const context: WorkflowContext<Input> = {
     ...ctx,
     step: Object.assign(checkpoint, { run: checkpoint }),
     sleep(duration) {
@@ -179,6 +191,24 @@ async function execute<Input, Output>(
     },
     waitForEvent,
     waitForApproval: (name, options) => waitForEvent<boolean>(name, options, true),
+    continueAsNew(nextInput, options) {
+      return sequential(async () => {
+        if (history.size) {
+          invalid("Workflow called continueAsNew() before replaying all completed waits.");
+        }
+        const delayMs = options?.delay === undefined ? undefined : parseDurationMs(options.delay);
+        ctx.signal.throwIfAborted();
+        queueMicrotask(() =>
+          pause({
+            [CONTINUE_AS_NEW]: {
+              input: nextInput,
+              ...(delayMs !== undefined ? { delayMs } : {}),
+            },
+          })
+        );
+        return new Promise<never>(() => {});
+      });
+    },
     run<T extends AnyDefinedTask>(child: T, payload: TaskPayload<T>) {
       return sequential(async () => {
         const { key, resume } = next("child");

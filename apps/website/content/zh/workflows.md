@@ -60,6 +60,34 @@ export const publishReport = workflow({
 | `await ctx.waitForEvent<T>("paid", { timeout: "2d" })` | 休眠等待外部系统（如支付回调接口）通过 `runs.sendEvent` 发来 JSON 事件 |
 | `await ctx.waitForApproval("publish", { timeout: "24h" })` | 休眠等待人工审批（批准得 `true`，拒绝得 `false`） |
 | `await ctx.run(子任务, 参数)` | 启动同一版本中的子任务，等待期间释放父工作流容器，完成后直接返回带类型的子任务结果（失败抛 `WorkflowChildError`） |
+| `return ctx.continueAsNew(nextInput, { delay? })` | 干净结束当前运行并原子续起一条全新的接力运行（支持可选 `delay`），把数小时乃至数十小时的大循环拆成轻片段、告别状态膨胀 |
+
+### 用 `ctx.continueAsNew` 在云端稳跑超长批处理（无需常驻 VPS）
+
+如果你要全站扫描 10,000 条记录，不要在单次容器里硬跑 20 小时——每次只处理 100 条，用 **`ctx.continueAsNew()`** 接力交棒即可：
+
+```ts
+import { workflow } from "@flaretask/sdk"
+
+export const syncCatalog = workflow({
+  id: "catalog.sync-all",
+  async run(input: { cursor: string | null; processed: number }, ctx) {
+    const page = await ctx.step("fetch-page", () => fetchNextBatch(input.cursor, 100))
+    if (page.items.length === 0) {
+      return { done: true, total: input.processed }
+    }
+    await ctx.step("process-page", () => syncItems(page.items))
+
+    // 干净结束本段运行，自动接力启动下一批 100 条（状态重置，不膨胀）
+    return ctx.continueAsNew(
+      { cursor: page.nextCursor, processed: input.processed + page.items.length },
+      { delay: "5s" },
+    )
+  },
+})
+```
+
+每一段都在几秒到几分钟内干净结束（Worker 和 Container 双端均支持），天然具备幂等防重（`continue:<runId>`），不再害怕长跑中断重头再来。
 
 ## 3. 从你自己的网站接口发送审批结果或 Webhook 事件
 

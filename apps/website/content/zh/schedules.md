@@ -17,6 +17,10 @@ export const weekdayDigest = schedules.task({
   cron: {
     pattern: "0 9 * * 1-5",
     timezone: "Asia/Shanghai",
+    environments: ["production"], // 可选：仅在 production 生效，staging/预览环境自动禁用
+  },
+  circuitBreaker: {
+    maxConsecutiveFailures: 5, // 可选：连续失败 5 次自动熔断暂停，防止故障空烧账单
   },
   async run({ timestamp, timezone }, ctx) {
     const localDate = new Intl.DateTimeFormat("en-CA", {
@@ -89,7 +93,9 @@ npm run deploy
 > [!TIP] 统计日报日期时，优先用参数里的 `timestamp` 而不是 `new Date()`
 > 假设某个任务定在 `23:59` 跑，如果排队或容器冷启动花了几秒钟跨过了零点，`new Date()` 就变成第二天了；而参数里的 `timestamp` 始终精确对应计划触发的那一分钟，算出来的报表日期永远不会错位。
 
-> [!DETAILS] 底层细节：防重触发、筛选记录与夏令时
+> [!DETAILS] 底层细节：防重触发、失败熔断器、环境过滤与夏令时
 > - **天然防重复**：FlareTask 基于 Cloudflare Durable Object Alarms 驱动定时调度，每次触发都会绑定唯一幂等键 `cron:<scheduleId>:<秒级时间戳>`，不会重复触发同一时刻的任务。
+> - **失败熔断保护（`circuitBreaker`）**：配置 `maxConsecutiveFailures` 后，若某个定时任务连续多次彻底失败（耗尽重试），调度器会自动暂停该计划（`paused_reason: "CIRCUIT_OPEN"`），避免上游接口挂了还在后台默默消耗容器算力。修复后调用 `POST /v1/schedules/<scheduleId>/resume`（或重新部署）即可恢复。
+> - **按环境启停（`environments`）**：在 `cron` 对象或顶层选项里配置 `environments: ["production"]`（不区分大小写），即可保证生产专属定时任务部署到 `staging` 或预览环境时自动禁用。
 > - **一键筛选所有定时运行记录**：系统会自动给定时触发的记录打上 `schedule` 和 `schedule:sched_<任务ID>` 标签，方便在控制台或 `runs.list({ tag: "schedule" })` 中单独筛选。
 > - **夏令时注意**：中国时区（`Asia/Shanghai`）无夏令时影响；若面向欧美时区且要求绝对均匀的时间间隔，建议选用 `"UTC"`。

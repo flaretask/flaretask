@@ -25,7 +25,7 @@ export const PayloadRefSchema = z.discriminatedUnion("kind", [
 ]);
 export type PayloadRef = z.infer<typeof PayloadRefSchema>;
 
-export const RunnerKindSchema = z.enum(["managed", "self-hosted", "dev"]);
+export const RunnerKindSchema = z.enum(["managed", "worker", "self-hosted", "dev"]);
 export type RunnerKind = z.infer<typeof RunnerKindSchema>;
 
 export const ActiveAttemptReportSchema = z.object({
@@ -75,6 +75,12 @@ export const WorkflowResumeSchema = z.object({
   data: z.unknown().optional(),
 });
 export type WorkflowResume = z.infer<typeof WorkflowResumeSchema>;
+
+export const WorkflowContinueAsNewSchema = z.object({
+  input: PayloadRefSchema,
+  delayMs: z.number().int().min(0).max(31_536_000_000).optional(),
+});
+export type WorkflowContinueAsNew = z.infer<typeof WorkflowContinueAsNewSchema>;
 
 export const ExecutePayloadSchema = z.object({
   workflowResumes: z.record(z.string(), WorkflowResumeSchema).optional(),
@@ -162,6 +168,7 @@ export const RunnerToPoolMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("complete"),
     suspend: WorkflowWaitSchema.optional(),
+    continueAsNew: WorkflowContinueAsNewSchema.optional(),
     runId: RunIdSchema,
     attemptId: z.string().min(1),
     leaseId: z.string().min(1),

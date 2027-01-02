@@ -25,6 +25,7 @@ export const DOCKER_RESULT_PREFIX = "__FLARETASK_DOCKER_RESULT__:";
 const INLINE_STEP_LIMIT_BYTES = 128 * 1024;
 const RUNTIME_STORE_SYMBOL = Symbol.for("@task-platform/sdk/runtime-store");
 const WORKFLOW_SUSPEND_SYMBOL = Symbol.for("@flaretask/workflow/suspend");
+const WORKFLOW_CONTINUE_SYMBOL = Symbol.for("@flaretask/workflow/continue-as-new");
 
 export interface AttemptBootstrapEnvelope {
   payload: ExecutePayload;
@@ -43,6 +44,7 @@ export interface AttemptBootstrapOutcome {
   ok: boolean;
   output?: unknown;
   suspend?: WorkflowWait;
+  continueAsNew?: { input: unknown; delayMs?: number };
   error?: StructuredTaskError;
 }
 
@@ -472,15 +474,26 @@ export async function executeAttemptBootstrap(
         await activeTask.onStartAttempt({ payload: validatedInput, ctx: activeCtx });
       }
       const result = await activeTask.run(validatedInput, activeCtx);
-      const suspendCandidate =
+      const rec =
         result && (typeof result === "object" || typeof result === "function")
-          ? (result as Record<symbol, unknown>)[WORKFLOW_SUSPEND_SYMBOL]
-          : undefined;
+          ? (result as Record<symbol, unknown>)
+          : null;
+      const suspendCandidate = rec ? rec[WORKFLOW_SUSPEND_SYMBOL] : undefined;
       if (suspendCandidate !== undefined) {
         if (activeTask.workflow !== true || payload.workflowResumes === undefined) {
           throw new Error("Only workflow runs may suspend");
         }
         return { ok: true, suspend: suspendCandidate as WorkflowWait };
+      }
+      const continueCandidate = rec ? rec[WORKFLOW_CONTINUE_SYMBOL] : undefined;
+      if (continueCandidate !== undefined) {
+        if (activeTask.workflow !== true || payload.workflowResumes === undefined) {
+          throw new Error("Only workflow runs may call continueAsNew()");
+        }
+        return {
+          ok: true,
+          continueAsNew: continueCandidate as { input: unknown; delayMs?: number },
+        };
       }
       if (typeof activeTask.onSuccess === "function") {
         await activeTask.onSuccess({ payload: validatedInput, output: result, ctx: activeCtx });

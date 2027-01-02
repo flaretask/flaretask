@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS runs (
   tags_json TEXT NOT NULL DEFAULT '[]',
   parent_run_id TEXT,
   replayed_from TEXT,
+  schedule_id TEXT,
   bundles_json TEXT,
   primary_region TEXT NOT NULL DEFAULT 'enam',
   idempotency_key TEXT NOT NULL,
@@ -166,6 +167,9 @@ CREATE TABLE IF NOT EXISTS schedules (
   cron_expr TEXT NOT NULL,
   timezone TEXT NOT NULL DEFAULT 'UTC',
   enabled INTEGER NOT NULL DEFAULT 1,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  max_consecutive_failures INTEGER,
+  paused_reason TEXT,
   next_fire_ms INTEGER,
   last_fire_ms INTEGER
 );
@@ -217,8 +221,15 @@ export const SCHEDULER_DO_COLUMN_UPGRADES = {
     tags_json: "TEXT NOT NULL DEFAULT '[]'",
     parent_run_id: "TEXT",
     replayed_from: "TEXT",
+    schedule_id: "TEXT",
   },
-  schedules: { ...QUEUE_AND_RETRY_COLUMNS, workflow: "INTEGER NOT NULL DEFAULT 0" },
+  schedules: {
+    ...QUEUE_AND_RETRY_COLUMNS,
+    workflow: "INTEGER NOT NULL DEFAULT 0",
+    consecutive_failures: "INTEGER NOT NULL DEFAULT 0",
+    max_consecutive_failures: "INTEGER",
+    paused_reason: "TEXT",
+  },
 };
 
 // Legacy runs tables do not have queue_name until the column upgrades finish.

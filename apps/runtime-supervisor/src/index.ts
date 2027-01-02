@@ -446,11 +446,17 @@ export function createSupervisorServer(options: SupervisorOptions = {}): http.Se
       await enqueueLogFlush(true);
       if (cbBase) {
         signal.throwIfAborted();
-        const output = result.ok && !result.suspend
+        const continueAsNew = result.ok && result.continueAsNew
+          ? {
+              input: await serializeOutputRef(result.continueAsNew.input, cbBase, payload.attemptToken, signal, fetchImpl),
+              ...(result.continueAsNew.delayMs !== undefined ? { delayMs: result.continueAsNew.delayMs } : {}),
+            }
+          : undefined;
+        const output = result.ok && !result.suspend && !continueAsNew
           ? await serializeOutputRef(result.output, cbBase, payload.attemptToken, signal, fetchImpl)
           : undefined;
         signal.throwIfAborted();
-        await complete({ ok: result.ok, suspend: result.suspend, output, error: result.error });
+        await complete({ ok: result.ok, suspend: result.suspend, continueAsNew, output, error: result.error });
       }
     } catch (err) {
       await enqueueLogFlush(true);

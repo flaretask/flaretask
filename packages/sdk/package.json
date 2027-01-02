@@ -1,6 +1,6 @@
 {
   "name": "@flaretask/sdk",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -25,7 +25,7 @@
     "prepack": "node ../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@flaretask/protocol": "0.3.2",
+    "@flaretask/protocol": "0.4.0",
     "zod": "^4.6.7"
   },
   "license": "MIT",

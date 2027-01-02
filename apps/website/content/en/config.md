@@ -17,6 +17,8 @@ export default defineConfig({
   dirs: ["./src/jobs", "./src/schedules"],
 
   // Project-wide defaults applied to any task that doesn't override them
+  runtime: "auto", // I/O tasks -> Cloudflare Workers ($0 I/O wait); native/heavy -> Containers
+  containerRuntime: "node24-slim",
   maxDuration: "10m",
   machine: "basic",
   retries: {
@@ -47,7 +49,8 @@ Individual settings written directly on a [`task({ ... })`](./tasks) always win 
 | `retries.default` | Project-wide default retry policy (`maxAttempts`, `backoff`, `initialDelayMs`, `factor`, `maxDelayMs`, `randomize`) |
 | `machine` | Default memory/concurrency tier (`"io"` for 16x I/O multiplexing per container, `"lite"`, `"basic"` *(default)*, or `"standard-1"`..`"standard-4"`), configuring worker V8 heap limits |
 | `pool` | Default execution pool (`"cloudflare"` by default, or `"self-hosted:<name>"`) |
-| `runtime` | Default runtime profile (`"node24-slim"` in guided deployments) |
+| `runtime` | Default execution engine: `"auto"` *(automatically routes pure I/O tasks to Cloudflare Workers and native/heavy/`>15m` tasks to Containers)*, `"worker"` *(force Cloudflare Workers V8 Isolate)*, or `"node24-slim"` / `"node22-slim"` *(Cloudflare Containers)* |
+| `containerRuntime` | Container runtime used when `runtime: "auto"` routes a heavy or native task to a Container (defaults to `"node24-slim"`) |
 | `project` | Optional project ID label in `manifest.json` (`TASK_PLATFORM_PROJECT_ID` overrides when set) |
 | `build.includeFiles` | Exact relative file paths copied alongside your bundled code (globs are not expanded; missing paths are skipped) |
 | `build.external` | Packages kept unbundled and copied into `node_modules` inside the dependency archive at runtime |

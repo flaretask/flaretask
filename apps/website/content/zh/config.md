@@ -17,6 +17,8 @@ export default defineConfig({
   dirs: ["./src/jobs", "./src/schedules"],
 
   // 全局默认设置：只要单个任务没单独写，就会自动继承这里的配置！
+  runtime: "auto", // 纯 I/O 自动跑 Cloudflare Workers（$0 I/O 等待）；原生依赖/重计算自动跑 Containers
+  containerRuntime: "node24-slim",
   maxDuration: "10m",
   machine: "basic",
   retries: {
@@ -47,7 +49,8 @@ export default defineConfig({
 | `retries.default` | 全局默认的失败自动重试策略（`maxAttempts`、`backoff`、`initialDelayMs`、`factor`、`maxDelayMs`、`randomize`） |
 | `machine` | 全局默认内存与并发规格预设（`"io"` 支持单容器 16 并发 I/O，以及 `"lite"`、`"basic"` *默认*、`"standard-1"` 至 `"standard-4"`），会自动配置执行进程的 V8 堆内存上限 |
 | `pool` | 全局默认执行池（默认 `"cloudflare"`，也可设为 `"self-hosted:<池名>"`） |
-| `runtime` | 全局默认运行时标识（一键引导部署使用 `"node24-slim"`） |
+| `runtime` | 全局默认执行引擎：`"auto"` *（自动将纯 I/O 任务路由到 Cloudflare Workers，原生依赖/重计算/`>15m` 任务路由到 Containers）*、`"worker"` *（强制 Cloudflare Workers V8 Isolate）* 或 `"node24-slim"` / `"node22-slim"` *（Cloudflare Containers）* |
+| `containerRuntime` | 当 `runtime: "auto"` 将重型或原生依赖任务分流到容器时使用的镜像档位（默认 `"node24-slim"`） |
 | `project` | 可选，写入构建清单的项目标识（若环境变量设置了 `TASK_PLATFORM_PROJECT_ID` 则以环境变量为准） |
 | `build.includeFiles` | 随代码包原路径一并复制的本地文件列表（请填写具体相对路径，暂不支持 `*` 通配符） |
 | `build.external` | 不参与代码单文件合并、改为原样复制进运行时依赖包 `node_modules` 的外部包名 |

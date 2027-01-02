@@ -1,9 +1,9 @@
 import { icon, loc } from "./theme.mjs"
 
 const products = [
-  ["workers", "Workers", "API requests", "接收 API 请求"],
+  ["workers", "Workers", "API & I/O tasks", "API 与 I/O 任务"],
   ["durable-objects", "Durable Objects", "Scheduling & retries", "任务调度与重试"],
-  ["containers", "Containers", "Managed execution", "托管执行"],
+  ["containers", "Containers", "Native & heavy jobs", "原生与重计算容器"],
   ["r2", "R2", "Task bundles & logs", "任务包与日志"],
   ["queues", "Queues", "Run status events", "运行状态事件"],
   ["d1", "D1", "Run history index", "运行记录索引"],
@@ -269,7 +269,7 @@ function deployment(t) {
       <div class="flow-copy">
         <h2 id="architecture-heading">${t("Dispatch diagram", "任务调度示意图")}</h2>
         <div class="flow-description">
-          <p class="managed-copy">${t("Cloudflare schedules and runs every task. No servers required.", "默认由 Cloudflare 调度并执行所有任务，无需自备服务器。")}</p>
+          <p class="managed-copy">${t("Workers run I/O tasks at $0 wait; Containers handle heavy Node.js jobs. No servers required.", "Workers 直跑 I/O 等待零计费，容器承接重计算任务，无需自备服务器。")}</p>
           <p class="hosted-copy">${t("Cloudflare schedules every task. Your servers run the code.", "Cloudflare 统一调度任务，由自有服务器执行代码。")}</p>
         </div>
       </div>
@@ -319,7 +319,7 @@ function deployment(t) {
     <ol class="plain-steps managed-steps" aria-label="${t("Four steps on Cloudflare", "Cloudflare 全托管四步流程")}">
       <li><span class="step-num">1</span><div><strong>${t("Your app triggers", "应用发起任务")}</strong><p>${t("Sends one HTTP call and gets a runId right away.", "发一条 HTTP 请求，立刻拿到 runId 返回。")}</p></div></li>
       <li><span class="step-num">2</span><div><strong>${t("Cloudflare schedules", "Cloudflare 调度")}</strong><p>${t("Workers and DO manage queues, cron, and retries.", "Workers 与 DO 管住队列并发、定时与重试。")}</p></div></li>
-      <li><span class="step-num">3</span><div><strong>${t("Containers run it", "容器并行执行")}</strong><p>${t("Node.js 24 slots wake on demand and sleep at zero cost.", "Node.js 24 按需并行跑，闲置 60 秒休眠零费用。")}</p></div></li>
+      <li><span class="step-num">3</span><div><strong>${t("Dual-Engine runs it", "双引擎自动执行")}</strong><p>${t("I/O tasks run in Workers ($0 wait); heavy Node.js wakes Containers.", "I/O 直跑 Workers 等待零计费，重计算自动唤醒容器。")}</p></div></li>
       <li><span class="step-num">4</span><div><strong>${t("R2 & D1 save state", "结果自动落盘")}</strong><p>${t("Logs and >128 KB outputs persist for the Dashboard.", "日志与大结果自动存进 R2，D1 留存索引。")}</p></div></li>
     </ol>
     <ol class="plain-steps hosted-steps" aria-label="${t("Four steps with self-hosted runners", "自有服务器混合模式四步流程")}">

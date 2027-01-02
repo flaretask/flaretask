@@ -159,7 +159,7 @@ async function review(root, guided, log, targetEnvironment = name) {
   try {
     built = await buildProjectRelease({
       projectRoot: root, outDir, projectId: "preview", environment: targetEnvironment,
-      ...(guided && { runtimeProfile: "node24-slim", targetPlatform: "linux" }),
+      ...(guided && { containerRuntime: "node24-slim", targetPlatform: "linux" }),
       ...(skip && { excludeEntry: "workers/tour.ts" }),
     });
   } catch (error) {
@@ -173,15 +173,19 @@ async function review(root, guided, log, targetEnvironment = name) {
   } finally { rmSync(outDir, { recursive: true, force: true }); }
   const { tasks, schedules } = built.manifest;
   if (guided) {
-    check(tasks.every(t => ["cloudflare", "worker"].includes(t.pool) && ["node22-slim", "node24-slim"].includes(t.runtime)),
-      "Automatic setup runs standard Node.js tasks on Cloudflare. For custom runtimes or your own servers, connect an existing environment.");
-    for (const task of tasks) task.runtime = "node24-slim";
+    check(tasks.every(t => ["cloudflare", "worker"].includes(t.pool) && ["worker", "node22-slim", "node24-slim"].includes(t.runtime)),
+      "Automatic setup runs standard Node.js and Worker tasks on Cloudflare. For custom runtimes or your own servers, connect an existing environment.");
+    for (const task of tasks) {
+      if (task.runtime !== "worker") task.runtime = "node24-slim";
+    }
     // The same source can have a different runtime on an operator-managed installation.
     built.manifest.taskContentHash = built.scan.taskContentHash = sha(managedImage + ":" + built.scan.taskContentHash);
   }
   check(ReleaseManifestSchema.safeParse(built.manifest).success,
     "Check task settings, including timeouts, schedules and retries. The project could not be packaged.");
-  log("Tasks to publish: " + tasks.map(t => JSON.stringify(t.id)).join(", "));
+  log("Tasks to publish: " + tasks.map(t =>
+    `${JSON.stringify(t.id)} [${t.runtime === "worker" ? "Worker · $0 I/O wait" : `Container · ${t.runtime}`}]`
+  ).join(", "));
   if (skip) log("The built-in tour and its schedule will stay on your computer.");
   if (guided) {
     log(`New runs in ${targetEnvironment} will use this version. It will replace the current schedule list.`);
@@ -456,7 +460,8 @@ export async function guidedDeploy(root, {
     !(boundProject === state.names.project && targetEnv === name) &&
     !(state.targets?.[`${boundProject}:${targetEnv}`] && existsSync(store.targetFile(boundProject, targetEnv)))
   );
-  const credentials = (first || verify || needsTargetProvision)
+  const needsWorkerExecutor = Boolean(built.workerBundleBuffer && built.manifest.workerBundle);
+  const credentials = (first || verify || needsTargetProvision || needsWorkerExecutor)
     ? await connect({ env, account: state?.account, ask, log })
     : null;
   const account = credentials?.CLOUDFLARE_ACCOUNT_ID ?? state.account;
@@ -565,6 +570,21 @@ export async function guidedDeploy(root, {
         environment: targetEnv,
         providerFactory: (s, e) => providerFactory(s, e, { fetchImpl }),
       });
+    }
+
+    if (built.workerBundleBuffer && built.manifest.workerBundle) {
+      step = "deploy native Cloudflare Worker executor";
+      const workerCreds = credentials ?? await connect({ env, account: currentReady.account, ask, log });
+      const workerProvider = providerFactory(currentReady, { ...env, ...workerCreds }, { fetchImpl });
+      const workerCount = built.manifest.tasks.filter(t => t.runtime === "worker").length;
+      log(`Deploying native Cloudflare Worker executor (${workerCount} I/O task${workerCount === 1 ? "" : "s"}, $0 I/O wait)…`);
+      await workerProvider.deployWorkerExecutor(built.workerBundleBuffer, built.manifest.workerBundle.sha256);
+      if (!currentReady.workerExecutorDeployed) {
+        currentReady.workerExecutorDeployed = true;
+        store.save(currentReady);
+        log("Binding WORKER_EXECUTOR Service Binding to Control Plane…");
+        await workerProvider.deploy();
+      }
     }
 
     step = "publish and verify the active version";

@@ -35,7 +35,7 @@ type ExecuteRequest = {
 type ActiveAttempts = Record<string, number>;
 type AttemptUpdate =
   | { kind: "start"; attemptId: string; expiresAt: number }
-  | { kind: "finish"; attemptId: string }
+  | { kind: "finish"; attemptId: string; idleHintSec?: number }
   | { kind: "exit"; generation: number }
   | { kind: "alarm" | "startup-failed" };
 class StartDeadlineExceeded extends Error {}
@@ -85,8 +85,12 @@ export class InstanceDO {
     }
   }
 
-  private idleTimeout(): number {
-    return Math.max(15, Number(this.env.DEFAULT_SLEEP_AFTER_SEC || "60")) * 1000;
+  private idleTimeout(hintSec?: number): number {
+    const defaultSec = Math.max(15, Number(this.env.DEFAULT_SLEEP_AFTER_SEC || "60"));
+    if (typeof hintSec === "number" && Number.isFinite(hintSec) && hintSec > 0) {
+      return Math.min(defaultSec, Math.max(5, Math.round(hintSec))) * 1000;
+    }
+    return defaultSec * 1000;
   }
 
   // Polling a live DO resets Cloudflare's inactivity timer. Under pressure,
@@ -145,8 +149,8 @@ export class InstanceDO {
       }
     }
     if (request.method === "POST" && url.pathname === "/attempt-finished") {
-      const { attemptId } = await request.json() as { attemptId: string };
-      const { remainingActive } = await this.updateAttempts({ kind: "finish", attemptId });
+      const { attemptId, idleHintSec } = await request.json() as { attemptId: string; idleHintSec?: number };
+      const { remainingActive } = await this.updateAttempts({ kind: "finish", attemptId, idleHintSec });
       if (remainingActive === 0) this.notifyCapacityIdle();
       return Response.json({ remainingActive });
     }
@@ -211,7 +215,8 @@ export class InstanceDO {
         await storage.deleteAlarm();
         // A queued alarm or repeated completion must not extend an already idle container.
         if (container?.running && (before || action.kind === "startup-failed")) {
-          await container.setInactivityTimeout(this.idleTimeout());
+          const hint = action.kind === "finish" ? action.idleHintSec : undefined;
+          await container.setInactivityTimeout(this.idleTimeout(hint));
         }
       }
       return { remainingActive: count, added: count > before };
@@ -227,13 +232,18 @@ export class InstanceDO {
     if (container) {
       const deadline = this.useNamedImage ? input.startByMs : undefined;
       if (!container.running && deadline !== undefined && Date.now() >= deadline) throw new StartDeadlineExceeded();
-      const key = payload.runtimeProfile.replaceAll("-", "_");
+      const rawKey = payload.runtimeProfile.replaceAll("-", "_");
+      // Worker tasks falling back to Container (e.g. older pinned release drain or no WORKER_EXECUTOR)
+      // transparently run on the standard Node Container runtime.
+      const key = rawKey === "worker" ? "node24_slim" : rawKey;
       // The built-in Node image needs no Dockerfile or registry. Only the
       // operator can opt in, never a task or a caller supplying an image URL.
       const managed = this.env.MANAGED_BASE_IMAGE === "cloudflare/debian-trixie" &&
         (key === "node22_slim" || key === "node24_slim");
       const image = this.useNamedImage
-        ? managed ? this.env.MANAGED_BASE_IMAGE : container.images?.[key]
+        ? managed
+          ? this.env.MANAGED_BASE_IMAGE
+          : container.images?.[key] ?? (rawKey === "worker" ? container.images?.["node22_slim"] : undefined)
         : undefined;
       if (this.useNamedImage && image == null) {
         return Response.json({ accepted: false, reason: "CONTAINER_IMAGE_NOT_CONFIGURED", imageKey: key }, { status: 503 });

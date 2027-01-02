@@ -40,9 +40,13 @@ export interface Env {
   INSTANCE_DO: DurableObjectNamespace;
   MANAGED_INSTANCE_DO: DurableObjectNamespace;
   MANAGED_CAPACITY_DO: DurableObjectNamespace;
+  /** Optional Service Binding to the Companion Worker Executor (`{worker}-exec`) for $0-I/O-wait V8 Isolate tasks. */
+  WORKER_EXECUTOR?: { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> };
   MANAGED_CONTAINER_ROUTE?: "legacy" | "durable_object";
   MANAGED_BASE_IMAGE?: "cloudflare/debian-trixie";
   MANAGED_MAX_INSTANCES?: string;
+  /** Fast idle sleep timeout (seconds) applied when SchedulerDO confirms no work is queued or imminent. */
+  ADAPTIVE_IDLE_SLEEP_SEC?: string;
   /** Expected SHA-256 hex digest of `platform/supervisor/runtime-supervisor.mjs` verified during container boot. */
   SUPERVISOR_EXPECTED_SHA256?: string;
   /** HMAC signing secret for runId-scoped read tokens & attempt tokens. */

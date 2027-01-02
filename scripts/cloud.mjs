@@ -93,6 +93,7 @@ function validate(state, name) {
     if (key !== undefined) check(keyId.test(key), "Invalid key receipt.");
   }
   check(state.linked === undefined || typeof state.linked === "boolean", "Invalid linked state flag.");
+  check(state.workerExecutorDeployed === undefined || typeof state.workerExecutorDeployed === "boolean", "Invalid worker executor state flag.");
   check(state.projectSlug === undefined || (typeof state.projectSlug === "string" && /^[a-zA-Z0-9._-]{1,80}$/.test(state.projectSlug)),
     "Invalid project slug in deployment record.");
   if (state.targets !== undefined) {
@@ -386,6 +387,10 @@ async function destroy(state, store, provider, { present, tags }, log, removePro
   if (present.has("queue")) {
     log("Checking Queue bindings and detaching the recorded Worker's consumer, if present.");
     await provider.detachQueueConsumer(present.has("worker"));
+  }
+  if (state.workerExecutorDeployed && typeof provider.removeWorkerExecutor === "function") {
+    log("Deleting " + (state.names.executorWorker ?? `${state.names.worker}-exec`));
+    await provider.removeWorkerExecutor();
   }
   for (const kind of ["worker", "app", "queue", "bucket", "db"]) {
     if (!present.has(kind)) continue;

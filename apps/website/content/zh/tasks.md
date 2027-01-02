@@ -85,9 +85,9 @@ export async function runSummaryAndWait(input: SummaryInput): Promise<SummaryRes
 | `maxDuration` | 单次尝试超时上限。默认 `"5m"`（300 秒），支持 `"30s"`、`"10m"`、`"2h"` 等写法，最高 `"7d"` |
 | `retry` | 失败自动重试策略，默认最多执行 `3` 次（首次 + 重试 2 次），详见[日志、文件与重试](./runtime) |
 | `queue`、`concurrency` | 限制共享队列总并发数，或按单客户 ID 排队，详见[并发、延迟与防重](./queues) |
-| `pool` | 默认 `"cloudflare"`（Cloudflare 托管容器）；设为 `"worker"` 可启用轻量 I/O 单容器 16 并发快车道；填 `"self-hosted:<池名>"` 可发往[你自己的服务器](./runners) |
-| `machine` | 内存与并发规格预设：`"io"` *（单容器复用 16 路并发 I/O 任务，128 MiB 堆上限）*、`"lite"`、`"basic"` *（默认）* 或 `"standard-1"` 至 `"standard-4"`，会自动调整执行子进程的 V8 内存上限与容器规格 |
-| `runtime` | 运行时环境标识（一键引导部署默认 `"node24-slim"`；自定义环境也支持 `"node22-slim"`、`"node22-media"`、`"node22-browser"`） |
+| `pool` | 默认 `"cloudflare"`（Cloudflare 托管执行）；设为 `"worker"` 可直接跑在 Cloudflare Worker V8 Isolate（等待网络 I/O 零计费）；填 `"self-hosted:<池名>"` 可发往[你自己的服务器](./runners) |
+| `machine` | 容器内存与并发档位：`"io"` *（Worker 任务默认档位，容器回退时启用单容器 16 并发复用）*、`"lite"` *（256 MiB / 1/16 vCPU，价格为 `basic` 的 1/4）*、`"basic"` *（默认，1 GiB / 1/4 vCPU）* 或 `"standard-1"` 至 `"standard-4"` |
+| `runtime` | 执行引擎：`"auto"` *（推荐——纯 I/O 任务自动跑 Cloudflare Workers，带原生依赖/重计算/`>15m` 任务自动跑 Containers）*、`"worker"` *（强制 Cloudflare Worker V8 Isolate，不兼容时构建期即报错）*、`"node24-slim"` *（Cloudflare Container）* 或 `"node22-slim"` / `"node22-media"` / `"node22-browser"` |
 | `requiredCaps` | 可选硬件能力标签数组（如 `["gpu", "ffmpeg"]`），仅分发给声明了对应能力的自托管服务器 |
 | `onStartAttempt`、`onSuccess`、`catchError`、`onFailure` | 任务生命周期钩子，详见[日志、文件与重试](./runtime) |
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 · 2027-01-02
+
+- **Cloudflare Dual-Engine (`runtime: "auto"` / `"worker"`)**: Per-task `esbuild` subgraph static analysis automatically routes pure I/O tasks (≤15m, fetch/API/AI/webhooks) into a native Companion Cloudflare Worker (`{worker}-exec`) over private bidirectional Service Bindings (`WORKER_EXECUTOR` ↔ `CONTROL_PLANE`) with `$0` wall-clock I/O wait, while automatically routing native addons (`sharp`, `.node`), `node:child_process`, heavy compute, or `>15m` tasks to Cloudflare Containers (`containerRuntime: "node24-slim"`). Includes automatic Container fallback for pinned older releases and fail-fast checks for explicit `runtime: "worker"`.
+- **Native Worker V8 Isolate Executor (`createWorkerExecutorHandler`)**: Full feature parity for Worker-routed tasks including `FLARETASK_WORKER_SHA256` verification, `AsyncLocalStorage`-scoped per-run `process.env` secret isolation, R2 NDJSON logs, `>128 KiB` R2 Claim-Check outputs, heartbeats/cancel, lifecycle hooks, and durable `workflow()` execution.
+- **Cost & Stability Controls**:
+  - **Adaptive Idle Sleep (`ADAPTIVE_IDLE_SLEEP_SEC=10`)**: Idle Containers sleep after 10 seconds when no backlog is queued and stay warm for 60 seconds under continuous traffic.
+  - **`lite` machine tier**: Lightweight `1/16 vCPU, 256 MiB` container profile for small Node.js/native jobs.
+  - **`ctx.continueAsNew(nextInput, { delay? })`**: Atomic workflow run chaining across both Worker and Container engines so long-running loops stay fast and bounded in history.
+  - **Schedule Circuit Breaker & `environments` filter**: Auto-pause schedules after `circuitBreaker.maxConsecutiveFailures` (`POST /v1/schedules/:id/resume` to re-enable) and activate schedules only in matching `environments`.
+- **Guided Cloud Deploy & Cleanup Hardening**: Guided deploy preserves `runtime: "auto"`/`"worker"` while using managed Node.js 24 as `containerRuntime`; added propagation retry to `/healthz` checks on brand-new `workers.dev` routes and `?force=true` circular Service Binding teardown on `npm run remove`.
+- **Updated Website & Bilingual Docs**: Documented Dual-Engine routing, Adaptive Idle Sleep, `lite` tier, `ctx.continueAsNew()`, and Schedule Circuit Breaker across the homepage, 5-Min Guide, and English/Chinese documentation.
+
 ## 0.3.2 · 2027-01-02
 
 - **Clean npm-first scaffolding by default**: `npm create flaretask@latest my-jobs` now generates a standard npm project (`@flaretask/sdk`, `@flaretask/cli`, `@flaretask/local`, `zod`) with your chosen directory name in `package.json` instead of vendoring `packages/*/dist` directories. Use `--vendored` only if you want self-contained local packages like the offline Starter ZIP.

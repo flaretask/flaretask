@@ -10,6 +10,7 @@ import {
   TriggerTaskRequestSchema,
   WorkflowEventRequestSchema,
   WorkflowWaitSchema,
+  WorkflowContinueAsNewSchema,
   createPrefixedId,
   isTerminalRunStatus,
   parseRunId,
@@ -186,7 +187,7 @@ export default {
 
     // 0. Health check & built-in Operations Console UI
     if (request.method === "GET" && url.pathname === "/healthz") {
-      return Response.json({ ok: true, version: "0.3.2", env: env.ENVIRONMENT });
+      return Response.json({ ok: true, version: "0.4.0", env: env.ENVIRONMENT });
     }
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/console")) {
       return new Response(renderConsoleHtml(isLocalDevelopment(url, env)), {
@@ -357,10 +358,18 @@ export default {
       return handleDrainRelease(decodeURIComponent(drainMatch[1]!), env, auth);
     }
 
-    // 7c. Dynamic Cron Schedules inspection
+    // 7c. Dynamic Cron Schedules inspection & circuit-breaker resume
     if (request.method === "GET" && url.pathname === "/v1/schedules") {
       const schedStub = getSchedulerStub(env, auth.projectId, auth.environment, 0);
       return schedStub.fetch("https://scheduler.internal/schedules");
+    }
+    const resumeSchedMatch = /^\/v1\/schedules\/([^/]+)\/resume$/.exec(url.pathname);
+    if (request.method === "POST" && resumeSchedMatch) {
+      const schedStub = getSchedulerStub(env, auth.projectId, auth.environment, 0);
+      return schedStub.fetch(
+        `https://scheduler.internal/schedules/${encodeURIComponent(decodeURIComponent(resumeSchedMatch[1]!))}/resume`,
+        { method: "POST" }
+      );
     }
 
     // 7d. Encrypted Secrets CRUD (AES-256-GCM at rest; never exposed to `dev` runners)
@@ -834,9 +843,14 @@ async function handleReleaseArtifactUpload(
       { status: 400 }
     );
   }
-  const r2Key = `tenants/${auth.tenantId}/projects/${auth.projectId}/bundles/${kind}/${actualSha}.tar.gz`;
+  const isWorkerScript = kind === "worker";
+  const r2Key = isWorkerScript
+    ? `tenants/${auth.tenantId}/projects/${auth.projectId}/bundles/worker/${actualSha}.mjs`
+    : `tenants/${auth.tenantId}/projects/${auth.projectId}/bundles/${kind}/${actualSha}.tar.gz`;
   await env.ARTIFACTS_BUCKET.put(r2Key, bytes, {
-    httpMetadata: { contentType: "application/gzip" },
+    httpMetadata: {
+      contentType: isWorkerScript ? "application/javascript; charset=utf-8" : "application/gzip",
+    },
   });
   return Response.json({ r2Key, sha256: actualSha, sizeBytes: bytes.byteLength }, { status: 201 });
 }
@@ -960,7 +974,11 @@ function validateRelease(
     return Response.json({ error: "RELEASE_SCOPE_MISMATCH" }, { status: 403 });
   }
   const prefix = `tenants/${auth.tenantId}/projects/${auth.projectId}/bundles/`;
-  for (const { r2Key } of [manifest.codeBundle, ...Object.values(manifest.depsBundles)]) {
+  for (const { r2Key } of [
+    manifest.codeBundle,
+    ...(manifest.workerBundle ? [manifest.workerBundle] : []),
+    ...Object.values(manifest.depsBundles),
+  ]) {
     // Keep legacy unprefixed fixture bundles separate from reserved storage namespaces.
     if (r2Key.startsWith("platform/") || (r2Key.startsWith("tenants/") && !r2Key.startsWith(prefix)) ||
         r2Key.split("/").some(segment => segment === "." || segment === "..")) {
@@ -1413,6 +1431,9 @@ async function enqueueTaskCore(
   const bundles: StoredBundlesInfo = {
     codeR2Key: manifest.codeBundle.r2Key,
     codeSha256: manifest.codeBundle.sha256,
+    ...(manifest.workerBundle
+      ? { workerR2Key: manifest.workerBundle.r2Key, workerSha256: manifest.workerBundle.sha256 }
+      : {}),
     depsByArch: Object.fromEntries(
       Object.entries(manifest.depsBundles).map(([arch, ref]) => [
         arch,
@@ -2382,6 +2403,7 @@ const StepSchema = z.object({ stepKey: z.string().min(1), output: PayloadRefSche
 const CompletionSchema = z.object({
   ok: z.boolean(),
   suspend: WorkflowWaitSchema.optional(),
+  continueAsNew: WorkflowContinueAsNewSchema.optional(),
   output: PayloadRefSchema.optional(),
   error: StructuredTaskErrorSchema.optional(),
 });
@@ -2465,6 +2487,9 @@ async function handleAttemptCallback(
   if (!validOutputRef(completion.data.output, claims)) {
     return Response.json({ error: "OUTPUT_SCOPE_MISMATCH" }, { status: 403 });
   }
+  if (!validOutputRef(completion.data.continueAsNew?.input, claims)) {
+    return Response.json({ error: "OUTPUT_SCOPE_MISMATCH" }, { status: 403 });
+  }
   const res = await schedStub.fetch("https://scheduler.internal/complete", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -2476,15 +2501,21 @@ async function handleAttemptCallback(
     }),
   });
 
-  // Pull runners manage their own lifecycle. Older tokens lack the managed flag.
+  // Pull runners & native Worker executor manage their own lifecycle. Older tokens lack the managed flag.
   if (claims.managed === false || !res.ok) return res;
+  const completePayload = await res.clone().json<{ idleHintSec?: number }>().catch(() => null);
   const instances = instanceNamespace(env, claims.sub);
   const instanceStub = instances.get(instances.idFromName(claims.sub));
   await instanceStub
     .fetch("https://instance.internal/attempt-finished", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ attemptId: claims.attemptId }),
+      body: JSON.stringify({
+        attemptId: claims.attemptId,
+        ...(typeof completePayload?.idleHintSec === "number"
+          ? { idleHintSec: completePayload.idleHintSec }
+          : {}),
+      }),
     })
     .catch(() => {});
 

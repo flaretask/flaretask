@@ -85,9 +85,9 @@ Every field except `id` and `run` (plus `schema` on `schemaTask`) is optional. P
 | `maxDuration` | Per-attempt time limit. Defaults to `"5m"` (`300` seconds), configurable from `"1s"` up to `"7d"` (`604,800` seconds) |
 | `retry` | Automatic retry settings—defaults to `3` attempts with exponential backoff. See [Logs, files & retries](./runtime) |
 | `queue`, `concurrency` | Limit parallel runs across a shared queue or per customer key. See [Concurrency & delays](./queues) |
-| `pool` | Defaults to `"cloudflare"` (Cloudflare Containers). Set `"worker"` for lightweight I/O multiplexing (up to 16 concurrent jobs per container), or `"self-hosted:<name>"` for [your own servers](./runners) |
-| `machine` | Memory & concurrency tier: `"io"` *(up to 16 concurrent I/O tasks per container, 128 MiB heap)*, `"lite"`, `"basic"` *(default)*, or `"standard-1"` through `"standard-4"`. Configures the worker’s V8 heap ceiling and container tier |
-| `runtime` | Runtime profile label (`"node24-slim"` in guided deployments; also supports `"node22-slim"`, `"node22-media"`, `"node22-browser"` on custom environments) |
+| `pool` | Defaults to `"cloudflare"` (Cloudflare managed execution). Set `"worker"` to run natively in a Cloudflare Worker V8 Isolate (`$0` I/O wait), or `"self-hosted:<name>"` for [your own servers](./runners) |
+| `machine` | Container memory & concurrency tier: `"io"` *(default for Worker tasks, or 16-lane I/O multiplexing on Container fallback)*, `"lite"` *(256 MiB / 1/16 vCPU, 4× cheaper than `basic`)*, `"basic"` *(default, 1 GiB / 1/4 vCPU)*, or `"standard-1"` through `"standard-4"` |
+| `runtime` | Execution engine: `"auto"` *(recommended — routes pure I/O tasks to Cloudflare Workers and native/heavy/`>15m` tasks to Containers)*, `"worker"` *(explicit Cloudflare Worker V8 Isolate — fails build fast if incompatible)*, `"node24-slim"` *(Cloudflare Container)*, or `"node22-slim"` / `"node22-media"` / `"node22-browser"` |
 | `requiredCaps` | Optional string array (e.g. `["gpu", "ffmpeg"]`). Only self-hosted runners advertising all listed capabilities will pick up the run |
 | `onStartAttempt`, `onSuccess`, `catchError`, `onFailure` | Lifecycle hooks around each attempt—see [Logs, files & retries](./runtime) |
 
