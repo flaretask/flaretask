@@ -317,16 +317,16 @@ function deployment(t) {
     </div>
     <p class="flow-status" role="status">${t("Your app sends tasks continuously. Three containers run them in parallel in this demo.", "演示中，应用持续发送任务，三个 Cloudflare 容器并行执行。")}</p>
     <ol class="plain-steps managed-steps" aria-label="${t("Four steps on Cloudflare", "Cloudflare 全托管四步流程")}">
-      <li><span class="step-num">1</span><div><strong>${t("Your app triggers a task", "你的应用发起任务")}</strong><p>${t("Next.js or any backend sends one HTTP request and gets a runId back immediately—never blocking the user.", "Next.js 或任意后端发一条 HTTP 请求，立刻拿到 runId 返回，页面绝不卡顿。")}</p></div></li>
-      <li><span class="step-num">2</span><div><strong>${t("Cloudflare queues & schedules", "Cloudflare 负责排队与调度")}</strong><p>${t("A Worker verifies your key while Durable Objects enforce queue concurrency limits, cron schedules, and retries.", "Worker 校验密钥，Durable Object 严格管住队列并发上限、Cron 定时与重试计划。")}</p></div></li>
-      <li><span class="step-num">3</span><div><strong>${t("Containers wake and run in parallel", "容器按需唤醒并行执行")}</strong><p>${t("Cloudflare Containers boot Node.js 24 slots to run real npm packages, then sleep after 60s idle at zero compute cost.", "Cloudflare Containers 拉起 Node.js 24 实例并行跑真实 npm 代码，闲置 60 秒自动休眠不花钱。")}</p></div></li>
-      <li><span class="step-num">4</span><div><strong>${t("Logs & large outputs land in R2", "日志与大结果自动落盘")}</strong><p>${t("Streams, artifacts, and >128 KB outputs persist to R2 automatically while D1 indexes history for the Dashboard.", "运行日志与超过 128 KB 的返回值自动存进 R2，D1 保存查询索引供控制台随时回看。")}</p></div></li>
+      <li><span class="step-num">1</span><div><strong>${t("Your app triggers", "应用发起任务")}</strong><p>${t("Sends one HTTP call and gets a runId right away.", "发一条 HTTP 请求，立刻拿到 runId 返回。")}</p></div></li>
+      <li><span class="step-num">2</span><div><strong>${t("Cloudflare schedules", "Cloudflare 调度")}</strong><p>${t("Workers and DO manage queues, cron, and retries.", "Workers 与 DO 管住队列并发、定时与重试。")}</p></div></li>
+      <li><span class="step-num">3</span><div><strong>${t("Containers run it", "容器并行执行")}</strong><p>${t("Node.js 24 slots wake on demand and sleep at zero cost.", "Node.js 24 按需并行跑，闲置 60 秒休眠零费用。")}</p></div></li>
+      <li><span class="step-num">4</span><div><strong>${t("R2 & D1 save state", "结果自动落盘")}</strong><p>${t("Logs and >128 KB outputs persist for the Dashboard.", "日志与大结果自动存进 R2，D1 留存索引。")}</p></div></li>
     </ol>
     <ol class="plain-steps hosted-steps" aria-label="${t("Four steps with self-hosted runners", "自有服务器混合模式四步流程")}">
-      <li><span class="step-num">1</span><div><strong>${t("Your app triggers with a target pool", "应用照常发任务，指定执行池")}</strong><p>${t("The SDK call stays identical—simply tag GPU or private-network jobs with a self-hosted pool.", "业务代码调用方式完全不变，只需给需要 GPU 或内网访问的任务标上自托管执行池。")}</p></div></li>
-      <li><span class="step-num">2</span><div><strong>${t("Your agent dials out over WSS", "自有机器主动外连，不用开端口")}</strong><p>${t("Run flaretask agent start on your host. It opens one outbound encrypted WebSocket—zero inbound firewall ports.", "你的服务器运行 flaretask agent start，通过单条加密 WSS 主动连上 Cloudflare，无需暴露公网 IP。")}</p></div></li>
-      <li><span class="step-num">3</span><div><strong>${t("Verified bundle runs in isolation", "校验拉包，在隔离环境运行")}</strong><p>${t("The agent pulls the SHA-256 verified bundle from R2 and runs it in an isolated process or Docker sandbox next to your DB or GPU.", "Agent 从 R2 拉取带 SHA-256 校验的任务包，在隔离进程或 Docker 容器中直连你的内网库与显卡。")}</p></div></li>
-      <li><span class="step-num">4</span><div><strong>${t("Unified retries, logs & approvals", "重试、日志、审批仍统一托管")}</strong><p>${t("Timeouts, DLQ webhooks, workflow approvals, and the browser Dashboard all work identically from one control plane.", "超时强杀、死信告警 Webhook、工作流审批暂停与 Dashboard 监控全部复用同一个控制面。")}</p></div></li>
+      <li><span class="step-num">1</span><div><strong>${t("App picks a pool", "应用指定执行池")}</strong><p>${t("Same SDK call, routed to your self-hosted pool.", "调用方式不变，路由到你的自托管执行池。")}</p></div></li>
+      <li><span class="step-num">2</span><div><strong>${t("Agent dials out", "机器主动外连")}</strong><p>${t("One outbound WSS to Cloudflare—zero open ports.", "单条加密 WSS 主动外连，无需开公网端口。")}</p></div></li>
+      <li><span class="step-num">3</span><div><strong>${t("Runs by your data", "就近隔离运行")}</strong><p>${t("Isolated process or Docker with local DB or GPU.", "进程或 Docker 沙箱直连内网数据库与显卡。")}</p></div></li>
+      <li><span class="step-num">4</span><div><strong>${t("One control plane", "统一托管监控")}</strong><p>${t("Retries, logs, workflows, and Dashboard stay unified.", "重试、日志、工作流与控制台全部统一复用。")}</p></div></li>
     </ol>
     ${serviceGuide(t)}
   </div>`
@@ -336,13 +336,6 @@ export function architecture(zh) {
   const { t, doc } = loc(zh)
   return `<section class="wrap architecture" id="how-it-works" aria-labelledby="architecture-heading">
     ${deployment(t)}
-    <dl class="spec-strip" aria-label="${t("FlareTask architecture summary", "FlareTask 技术栈摘要")}">
-      <div><dt>${t("Runtime", "执行运行时")}</dt><dd>Node.js 24 · npm</dd></div>
-      <div><dt>${t("Control plane", "控制面")}</dt><dd>Workers + SQLite DO</dd></div>
-      <div><dt>${t("Storage", "持久化存储")}</dt><dd>R2 + D1 + Queues</dd></div>
-      <div><dt>${t("Connect", "接入方式")}</dt><dd>TS SDK / HTTP / CLI</dd></div>
-      <div><dt>${t("Runs on", "执行环境")}</dt><dd>${t("Cloudflare / Self-Hosted", "Cloudflare / 自托管")}</dd></div>
-    </dl>
     <div class="ops" id="publish-tasks">
       <div><h2>${t("One command to deploy.", "一条命令发布任务。")}</h2>
       <div class="publish-cli">${terminal}<div class="deploy-line block"><span aria-hidden="true">$</span><code>npm run deploy</code>

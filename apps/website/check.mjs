@@ -26,7 +26,6 @@ for (const lang of ["", "zh/"]) {
   assert.ok(home.includes('href="#playground"'))
   assert.ok(home.includes('id="limits"'))
   assert.ok(home.includes('class="plain-steps managed-steps"'))
-  assert.ok(home.includes('class="spec-strip"'))
   assert.ok(home.includes("<code>" + create + "</code>"))
   assert.ok(home.includes('href="https://www.npmjs.com/package/create-flaretask"'))
   assert.ok(home.includes('href="/flaretask-starter.zip" download'))
