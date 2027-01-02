@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import "../../create-flaretask/require-node.mjs"
 import { spawn } from "node:child_process"
-import { existsSync, watch } from "node:fs"
+import { existsSync, realpathSync, watch } from "node:fs"
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { once } from "node:events"
 import os from "node:os"
@@ -195,9 +195,12 @@ async function main() {
     }
   }
 }
+const realOrResolve = (p) => {
+  try { return realpathSync(p) } catch { return path.resolve(p) }
+}
 const isDirectInvocation = Boolean(
   process.argv[1] &&
-  (path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) ||
+  (realOrResolve(process.argv[1]) === realOrResolve(fileURLToPath(import.meta.url)) ||
     /(?:^|[\\/])flaretask-local(?:\.m?js|\.cmd|\.ps1)?$/i.test(process.argv[1]))
 )
 if (isDirectInvocation) {

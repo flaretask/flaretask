@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   ExecutePayloadSchema,
   INLINE_PAYLOAD_LIMIT_BYTES,
@@ -580,13 +581,20 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+function realOrResolve(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 if (process.argv.includes(ATTEMPT_BOOTSTRAP_CLI_FLAG)) {
   void runAttemptBootstrapFromStdin();
 } else if (
   process.env.SUPERVISOR_AUTOSTART === "1" ||
   (process.argv[1] &&
-    path.resolve(process.argv[1]) ===
-      path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")))
+    realOrResolve(process.argv[1]) === realOrResolve(fileURLToPath(import.meta.url)))
 ) {
   const server = createSupervisorServer();
   server.listen(PORT, "0.0.0.0", () => {
