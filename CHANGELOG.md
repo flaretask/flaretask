@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 · 2027-01-02
+## 0.3.1 · 2027-01-02
 
 - Guided `npm run deploy` provisions a complete, Docker-free Cloudflare deployment using managed Node.js 24 containers (4 parallel container slots by default, configurable via `--cap`), verifies execution with a harmless cloud calculation, and activates your tasks.
 - Add `npx flaretask link` for zero-downtime deployment recovery on new laptops without rotating `JWT_SIGNING_SECRET`, plus `--env <name>` multi-environment isolation and `--shared` multi-project control-plane sharing, and independent `VAULT_ENCRYPTION_SECRET` with `POST /v1/secrets/reencrypt`.
