@@ -251,7 +251,7 @@ ${canonical}<link rel="alternate" hreflang="en" href="${origin + path}"><link re
 <a class="btn top-cta" href="${doc("quickstart")}">${start} ${icon("ArrowUpRight", 16)}</a><button class="burger" aria-label="Menu" aria-controls="menu" aria-expanded="false">${icon("Menu", 23)}</button></div></div>
 <div id="menu" hidden>${nav}<a href="${repoUrl}" target="_blank" rel="noopener noreferrer">GitHub ↗</a><a href="${doc("quickstart")}">${start} →</a></div></header>
 ${body}
-<footer><div class="wrap"><div class="footlinks"><div>${logo}<p>${t("Background tasks for TypeScript.", "为 TypeScript 开发者打造的后台任务平台。")}</p><a class="foot-github" href="${repoUrl}" target="_blank" rel="noopener noreferrer">${githubIcon(16)}<span>flaretask/flaretask</span>${icon("ArrowUpRight", 13)}</a></div>
+<footer><div class="wrap"><div class="footlinks"><div>${logo}<p>${t("Background tasks for TypeScript.", "为 TypeScript 开发者打造的后台任务平台。")}</p><div class="foot-social"><a class="foot-github" href="${repoUrl}" target="_blank" rel="noopener noreferrer">${githubIcon(16)}<span>flaretask/flaretask</span>${icon("ArrowUpRight", 13)}</a><a class="foot-github" href="mailto:hi@flaretask.dev">${icon("Mail", 15)}<span>hi@flaretask.dev</span></a></div></div>
 ${[
   [
     t("Product", "产品"),
@@ -277,6 +277,7 @@ ${[
     [doc("troubleshooting"), t("Troubleshooting", "排查问题")],
     ["https://www.npmjs.com/package/create-flaretask", t("Starter on npm", "npm 入门项目")],
     ["/flaretask-starter.zip", t("Download ZIP", "下载 ZIP")],
+    ["mailto:hi@flaretask.dev", "hi@flaretask.dev"],
   ],
 ]
   .map(

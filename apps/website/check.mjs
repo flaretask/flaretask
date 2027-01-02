@@ -28,6 +28,7 @@ for (const lang of ["", "zh/"]) {
   assert.ok(home.includes('class="plain-steps managed-steps"'))
   assert.ok(home.includes("<code>" + create + "</code>"))
   assert.ok(home.includes('href="https://www.npmjs.com/package/create-flaretask"'))
+  assert.ok(home.includes('href="mailto:hi@flaretask.dev"'))
   assert.ok(home.includes('href="/flaretask-starter.zip" download'))
   const onePage = read(lang + "guide.html")
   assert.ok(onePage.includes('id="g-local"') && onePage.includes('id="g-limits"'))
@@ -58,7 +59,7 @@ const privateData =
   /(?:tp|ft)[-_](?:cloud[-_]test|local[-_]dev|test[-_]\d+)|(?:[a-z0-9-]+\.){2}workers\.dev|\b[a-f0-9]{32}\b|\b[A-Z]:[\\/](?:Devs|Users|Projects)|\/(?:Users|home)\/[a-z0-9_.-]+\/|\b(?:cloud|dev)[-_]agent[-_]tok|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:CLOUDFLARE_API_TOKEN|TASK_PLATFORM_API_KEY)\s*=\s*["'][a-z0-9_-]{12,}/i
 let links = 0
 function checkLink(from, url) {
-  if (url.startsWith("https://")) return
+  if (url.startsWith("https://") || url === "mailto:hi@flaretask.dev") return
   const u = new URL(url, "https://test.invalid/" + from)
   assert.equal(u.origin, "https://test.invalid")
   const p = decodeURIComponent(u.pathname.slice(1)) || "index"

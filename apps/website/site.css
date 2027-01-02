@@ -2314,11 +2314,16 @@ dialog input {
   background: #ffffff0c;
   border-color: var(--line);
 }
+.foot-social {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
 .foot-github {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  margin-top: 16px;
   padding: 6px 11px;
   border-radius: 8px;
   font: 500 13px/1 var(--mono);
