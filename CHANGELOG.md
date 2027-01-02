@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 · 2027-01-02
+
+- **Clean npm-first scaffolding by default**: `npm create flaretask@latest my-jobs` now generates a standard npm project (`@flaretask/sdk`, `@flaretask/cli`, `@flaretask/local`, `zod`) with your chosen directory name in `package.json` instead of vendoring `packages/*/dist` directories. Use `--vendored` only if you want self-contained local packages like the offline Starter ZIP.
+- **Fixed npm starter local dev & trigger**: `flaretask deploy` persists `.flaretask/local-release.json` during local sessions, and `@flaretask/cli/example` exports `runExample` so `npm run dev`, `npm run demo`, `npm run tour`, and `npm run trigger` work seamlessly with friendly pre-deploy guidance.
+- **Zero-config CLI target discovery & readable logs**: `flaretask runs list`, `flaretask logs`, and `flaretask trigger` automatically detect active local `npx flaretask dev` sessions (including non-default ports) and project `.env.local` / `.env` files. `flaretask logs` unwraps nested structured JSON logs automatically, and interactive terminals display clean tables/lines (`--json` for raw JSON).
+- **Updated Next.js & CLI guides**: Explicitly list `zod` in existing-project install commands for pnpm/Yarn PnP compatibility and document the `ws` `overrides` note for `npm audit`.
+
 ## 0.3.1 · 2027-01-02
 
 - Guided `npm run deploy` provisions a complete, Docker-free Cloudflare deployment using managed Node.js 24 containers (4 parallel container slots by default, configurable via `--cap`), verifies execution with a harmless cloud calculation, and activates your tasks.

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { endpoint, handleOperation, resolveTaskTarget, taskTarget } from "../packages/cli/src/operations.js";
+import { endpoint, handleOperation, normalizeLogEntry, resolveTaskTarget, taskTarget } from "../packages/cli/src/operations.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -117,5 +117,69 @@ describe("CLI routing and safer defaults", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("auto-loads TASK_PLATFORM_API_URL and TASK_PLATFORM_API_KEY from .env.local and .env when shell vars are unset", async () => {
+    for (const k of ["API_URL", "API_KEY", "ENV", "PROJECT_ID"]) vi.stubEnv("TASK_PLATFORM_" + k, undefined);
+    const root = mkdtempSync(join(process.cwd(), "tests", "cli-envfile-"));
+    try {
+      writeFileSync(
+        join(root, ".env.local"),
+        '# Local app env\nexport TASK_PLATFORM_API_URL="http://127.0.0.1:8899"\nTASK_PLATFORM_API_KEY=\'local_secret_123\'\n'
+      );
+      expect(await resolveTaskTarget(root)).toEqual({
+        apiUrl: "http://127.0.0.1:8899",
+        apiKey: "local_secret_123",
+        local: true,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("unwraps nested structured JSON logger lines cleanly in flaretask logs", async () => {
+    const unwrapped = normalizeLogEntry({
+      ts: 1798878769936,
+      stream: "stdout",
+      level: "info",
+      message: JSON.stringify({
+        level: "warn",
+        runId: "run_s0_abc",
+        attemptId: "att_123",
+        message: "Calculating report",
+        meta: { count: 3 },
+      }),
+    });
+    expect(unwrapped).toEqual({
+      ts: 1798878769936,
+      stream: "stdout",
+      level: "warn",
+      message: "Calculating report",
+      meta: { count: 3 },
+    });
+
+    const plain = normalizeLogEntry({ ts: 123, stream: "stdout", level: "info", message: "Plain hello" });
+    expect(plain).toEqual({ ts: 123, stream: "stdout", level: "info", message: "Plain hello" });
+
+    vi.stubEnv("TASK_PLATFORM_API_KEY", "api-key");
+    vi.stubEnv("TASK_PLATFORM_API_URL", "https://jobs.example.invalid");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fetch = vi.fn(async () =>
+      Response.json({
+        entries: [
+          {
+            ts: 1798878769936,
+            stream: "stdout",
+            level: "info",
+            message: JSON.stringify({ level: "info", message: "Calculating report", meta: { count: 3 } }),
+          },
+        ],
+      })
+    );
+    vi.stubGlobal("fetch", fetch);
+    await handleOperation(["logs", "run_s0_0mycll8nlvut0pwv97d", "--json"]);
+    const printed = JSON.parse(String(log.mock.calls[0]?.[0]));
+    expect(printed.message).toBe("Calculating report");
+    expect(printed.meta).toEqual({ count: 3 });
   });
 });

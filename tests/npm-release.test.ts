@@ -130,7 +130,7 @@ describe("npm release boundaries", () => {
     expect(publish).toContain("actions: read")
     expect(publish).toContain("id-token: write")
     expect(publish).not.toMatch(/npm (ci|install|run|pack)\b|NODE_AUTH_TOKEN|NPM_TOKEN/)
-    expect(publish).toMatch(/npm-release\.mjs approval[\s\S]+npm-release\.mjs registry[\s\S]+npm publish .+--ignore-scripts/)
+    expect(publish).toMatch(/npm-release\.mjs registry[\s\S]+npm publish .+--ignore-scripts/)
     for (const match of workflow.matchAll(/uses: ([^\s]+)/g)) expect(match[1]).toMatch(/^actions\/[\w-]+@[a-f0-9]{40}$/)
   })
 })

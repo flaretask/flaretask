@@ -1,6 +1,6 @@
 {
   "name": "@flaretask/runtime-supervisor",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "homepage": "https://flaretask.dev",
   "repository": {
     "type": "git",
@@ -34,7 +34,7 @@
     "prepack": "node ../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@flaretask/protocol": "0.3.1"
+    "@flaretask/protocol": "0.3.2"
   },
   "license": "MIT",
   "engines": {

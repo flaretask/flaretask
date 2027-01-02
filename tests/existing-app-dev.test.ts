@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { INLINE_PAYLOAD_LIMIT_BYTES } from "@flaretask/protocol";
 import { createTasksClient } from "@flaretask/sdk";
 import { startEmbeddedDevServer } from "../packages/cli/src/dev-runner.js";
+import { resolveTaskTarget } from "../packages/cli/src/operations.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -123,7 +124,20 @@ export const sendWelcome = task({
     });
 
     const firstKey = server1.apiKey;
+    // Active local dev session should be auto-discovered by CLI commands even on a random ephemeral port
+    const prevUrl = process.env.TASK_PLATFORM_API_URL;
+    const prevKey = process.env.TASK_PLATFORM_API_KEY;
+    delete process.env.TASK_PLATFORM_API_URL;
+    delete process.env.TASK_PLATFORM_API_KEY;
+    try {
+      const discovered = await resolveTaskTarget(dir);
+      expect(discovered).toEqual({ apiUrl: server1.origin, apiKey: server1.apiKey, local: true });
+    } finally {
+      if (prevUrl !== undefined) process.env.TASK_PLATFORM_API_URL = prevUrl;
+      if (prevKey !== undefined) process.env.TASK_PLATFORM_API_KEY = prevKey;
+    }
     await server1.close();
+    expect(fs.existsSync(path.join(dir, ".flaretask", "local", "session.json"))).toBe(false);
 
     // 5. Restart server -> persistent local dev key is preserved so Next.js .env.local stays valid!
     const server2 = await startEmbeddedDevServer({
@@ -137,17 +151,16 @@ export const sendWelcome = task({
     expect(server2.apiKey).toBe(firstKey);
   });
 
-  it("scaffolds a clean npm-upgradable project without vendored packages/* when --use-npm is passed", () => {
+  it("scaffolds a clean npm-upgradable project by default without vendored packages/* and supports --vendored for offline use", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tp-create-npm-"));
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    const target = path.join(tmp, "clean-app");
+    const target = path.join(tmp, "Clean App");
 
     execFileSync(
       process.execPath,
       [
         path.resolve(process.cwd(), "packages/create-flaretask/index.mjs"),
         target,
-        "--use-npm",
         "--no-install",
         "--yes",
         "--template",
@@ -157,12 +170,33 @@ export const sendWelcome = task({
     );
 
     expect(fs.existsSync(path.join(target, "packages"))).toBe(false);
+    expect(fs.existsSync(path.join(target, "ZOD-LICENSE"))).toBe(false);
     const pkg = JSON.parse(fs.readFileSync(path.join(target, "package.json"), "utf8"));
+    expect(pkg.name).toBe("clean-app");
     expect(pkg.workspaces).toBeUndefined();
+    expect(pkg.overrides?.ws).toBeTruthy();
     expect(pkg.dependencies["@flaretask/sdk"]).toMatch(/^\^0\./);
     expect(pkg.devDependencies["@flaretask/cli"]).toMatch(/^\^0\./);
     expect(pkg.devDependencies["@flaretask/local"]).toMatch(/^\^0\./);
     expect(pkg.scripts.dev).toBe("flaretask dev");
-    expect(fs.readFileSync(path.join(target, "trigger.ts"), "utf8")).toContain('from "@flaretask/sdk"');
+    expect(fs.readFileSync(path.join(target, "trigger.ts"), "utf8")).toContain('from "@flaretask/cli/example"');
+
+    // --vendored retains self-contained packages/* for offline workflows
+    const vendored = path.join(tmp, "offline-app");
+    execFileSync(
+      process.execPath,
+      [
+        path.resolve(process.cwd(), "packages/create-flaretask/index.mjs"),
+        vendored,
+        "--vendored",
+        "--no-install",
+        "--yes",
+      ],
+      { cwd: tmp, encoding: "utf8", windowsHide: true }
+    );
+    expect(fs.existsSync(path.join(vendored, "packages", "cli"))).toBe(true);
+    const vendoredPkg = JSON.parse(fs.readFileSync(path.join(vendored, "package.json"), "utf8"));
+    expect(vendoredPkg.name).toBe("offline-app");
+    expect(vendoredPkg.workspaces).toEqual(["packages/*"]);
   });
 });

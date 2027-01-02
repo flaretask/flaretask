@@ -20,15 +20,16 @@ npm install @flaretask/sdk
 ### 方式 B：把 `workers/` 直接放进 Next.js 仓库里 *（单仓库 + 自动共享类型）*
 
 如果你希望网站代码和后台任务放在同一个 Git 仓库里维护：
-1. 在你的 **Next.js 项目**根目录（本地使用 Node.js 24 运行 CLI）安装 SDK 和命令行工具：
+1. 在你的 **Next.js 项目**根目录（本地使用 Node.js 24 运行 CLI）安装 SDK、Zod 和命令行工具：
 
 ```sh
-npm install @flaretask/sdk
+npm install @flaretask/sdk zod
 npm install --save-dev @flaretask/cli
 ```
 
-> [!TIP] 项目里已经在用 Zod 3 怎么办？
-> `@flaretask/sdk` 同时兼容 **Zod 3** 和 **Zod 4**。你完全不需要升级或改动 Next.js 项目里现有的 `zod` 版本，直接复用即可。
+> [!TIP] 已在用 Zod 3、使用 pnpm，或遇到 `npm audit` 提示？
+> - `@flaretask/sdk` 同时兼容 **Zod 3** 和 **Zod 4**，直接复用项目已有版本即可；显式声明 `zod` 能保证 pnpm / Yarn PnP 下 `workers/` 中的 `import { z } from "zod"` 正常解析。
+> - 如果 `npm audit` 提示 Cloudflare Miniflare/Wrangler 传递依赖 `ws` 的高危告警，只需在 `package.json` 加上 `"overrides": { "ws": "8.23.4" }` 再重新 `npm install`（**不要**执行 `npm audit fix --force`，以免把 `@flaretask/cli` 降级到旧版）。
 
 2. 在 Next.js 项目根目录新建 `workers/report.ts`：
 
@@ -55,7 +56,7 @@ export const summary = schemaTask({
 npx flaretask dev --write-env .env.local
 ```
 
-它会在本地 `http://127.0.0.1:8787` 启动完整的任务调度器与可视化控制台，自动把本地连接变量写入 `.env.local`，并在你修改保存 `workers/` 代码时毫秒级热更新版本（不会因保存文件而误触发真实任务）。
+它会在本地 `http://127.0.0.1:8787` 启动完整的任务调度器与可视化控制台，自动把本地连接变量写入 `.env.local`，并在你修改保存 `workers/` 代码时毫秒级热更新版本（不会因保存文件而误触发真实任务）。在另一个终端里直接运行 `npx flaretask runs list` 或 `npx flaretask logs <runId>` 也会自动连接当前本地服务与 `.env.local`，无需手动导出环境变量。
 
 等本地开发完成准备正式上线时，再一键部署到 Cloudflare：
 

@@ -427,6 +427,7 @@ export async function startEmbeddedDevServer(
     ? fs.mkdtempSync(path.join(os.tmpdir(), "flaretask-dev-once-"))
     : path.join(flaretaskDir, "local");
   const lockFile = path.join(flaretaskDir, "session.lock");
+  const sessionInfoFile = path.join(storageDir, "session.json");
 
   if (!options.once) {
     fs.mkdirSync(flaretaskDir, { recursive: true, mode: 0o700 });
@@ -485,6 +486,7 @@ export async function startEmbeddedDevServer(
       await platform?.close();
     } finally {
       if (!options.once) {
+        try { fs.unlinkSync(sessionInfoFile); } catch {}
         try { fs.unlinkSync(lockFile); } catch {}
       } else {
         fs.rmSync(storageDir, { recursive: true, force: true, maxRetries: 4 });
@@ -500,6 +502,15 @@ export async function startEmbeddedDevServer(
       projectId,
       environment,
     });
+    if (!options.once) {
+      const tmp = `${sessionInfoFile}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({ origin: platform.origin, pid: process.pid, projectId, environment }) + "\n",
+        { flag: "wx", mode: 0o600 }
+      );
+      fs.renameSync(tmp, sessionInfoFile);
+    }
 
     const publishTasks = async () => {
       const latestCfg = (await loadProjectConfig(projectRoot)).config;

@@ -25,21 +25,21 @@ FlareTask CLI 负责扫描 `workers/` 任务文件、启动本地模拟环境与
 | `npm run typecheck`、`npm run scan`、`npm run build` | 依次用于检查 TypeScript 类型、查看扫描出的任务 JSON、或在 `.flaretask/build/` 生成本地打包产物 |
 | `npm run cloud -- doctor --name production --remote` | 连线检查 Cloudflare 账号中引导部署各项资源的健康状态 |
 
-*（如果你创建新项目时不想要 `workers/tour.ts` 演示文件，可以用 `npm create flaretask@latest my-report -- --template basic` 创建最简纯净模板；加上 `--use-npm` 则直接从 npm 安装 `@flaretask/*` 依赖而不复制本地 `packages/` 目录。）*
+*（如果你创建新项目时不想要 `workers/tour.ts` 演示文件，可以用 `npm create flaretask@latest my-report -- --template basic` 创建最简纯净模板；脚手架默认直接从 npm 安装 `@flaretask/*` 依赖，仅在需要离线自包含 `packages/` 目录时才加 `--vendored`。）*
 
 ## 2. 在已有项目中安装完整版 CLI
 
 本地开发和运行 CLI 推荐使用 **Node.js 24**（最低 `22.19.0`）。*（仅安装 `@flaretask/sdk` 调用任务的业务网站服务器则兼容 Node.js 20、22、24。）*
 
 ```sh
-npm install @flaretask/sdk
+npm install @flaretask/sdk zod
 npm install --save-dev @flaretask/cli
 npx flaretask help
 ```
 
 ## 3. `flaretask` 全量命令速查
 
-只要当前项目目录完成过一次引导部署（存在 `.flaretask/` 记录），下面所有远端命令都会**自动读取云端连接地址和项目密钥**，无需手动在终端配置任何环境变量！
+只要当前项目目录里正在运行 `npx flaretask dev`、存在 `.env.local` / `.env`、或者完成过一次引导部署（`.flaretask/`），下面所有命令都会**自动读取连接地址和 API 密钥**，无需手动在终端 `export` 环境变量！脚本解析时可加 `--json` 输出纯 JSON。
 
 | 命令 | 作用说明 |
 | --- | --- |
@@ -49,9 +49,9 @@ npx flaretask help
 | `npx flaretask env [--env 环境] [--write FILE]` | 打印或导出供业务网站使用的环境变量配置 |
 | `npx flaretask remove` | 交互确认后永久清理引导部署创建的云资源 |
 | `npx flaretask trigger 任务ID --input JSON [--env 环境]` | 直接从终端触发一次云端或本地开发任务（如 `--input '{"rows":[2,3]}'`） |
-| `npx flaretask runs list [--limit N] [--env 环境]` | 在终端列出最近的运行记录与状态 |
+| `npx flaretask runs list [--limit N] [--env 环境] [--json]` | 在终端列出最近的运行记录与状态（交互终端默认表格展示，加 `--json` 输出原始 JSON） |
 | `npx flaretask runs inspect 运行ID [--env 环境]` | 查看单条运行的详细状态、重试次数和返回 JSON |
-| `npx flaretask logs 运行ID [--follow] [--env 环境]` | 查看单条运行的日志，加 `--follow` 基于游标增量实时滚动追踪输出 |
+| `npx flaretask logs 运行ID [--follow] [--env 环境] [--json]` | 查看单条运行的日志，加 `--follow` 基于游标增量实时滚动追踪输出（自动解包结构化日志） |
 | `npx flaretask runs cancel 运行ID [--env 环境]` | 请求取消一条排队或运行中的任务 |
 | `npx flaretask runs retry 运行ID --yes [--latest] [--input JSON] [--env 环境]` | 重跑任务并生成新 `runId`（加 `--latest` 使用最新部署的代码版本） |
 | `npx flaretask secrets list [--env 环境]` | 查看云端已配置的运行时密钥名称列表 |

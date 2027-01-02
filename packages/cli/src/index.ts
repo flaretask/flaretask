@@ -165,15 +165,37 @@ async function main(): Promise<void> {
       }
       const projectId = process.env.TASK_PLATFORM_PROJECT_ID ?? config.project ?? "proj_demo";
       const environment = process.env.TASK_PLATFORM_ENV ?? "staging";
+      const isLocalDemo = process.env.FLARETASK_DEMO === "1";
       const res = await deployProjectRelease({
         projectRoot,
         projectId,
         environment,
         apiUrl,
         apiKey,
-        setAsDefault: true,
+        setAsDefault: !isLocalDemo,
         fetchImpl: safeFetch,
       });
+      if (res.manifest.projectId !== projectId || res.manifest.environment !== environment) {
+        throw new Error("Release target mismatch. Check the project, environment and key.");
+      }
+      const cloudModUrl = new URL(
+        import.meta.url.endsWith(".ts") ? "../../../scripts/cloud-deploy.mjs" : "./cloud/cloud-deploy.mjs",
+        import.meta.url
+      );
+      const { rememberRelease } = (await import(cloudModUrl.href)) as {
+        rememberRelease: (
+          root: string,
+          file: string,
+          target: { apiUrl: string; projectId: string; environment: string },
+          releaseId: string
+        ) => void;
+      };
+      rememberRelease(
+        projectRoot,
+        isLocalDemo ? "local-release.json" : "release.json",
+        { apiUrl, projectId, environment },
+        res.releaseId
+      );
       console.log(JSON.stringify(res, null, 2));
       break;
     }
@@ -280,10 +302,10 @@ async function main(): Promise<void> {
     }
     default: {
       if (!["help", "--help", "-h"].includes(command)) throw new Error("Unknown command. Use flaretask help.");
-      console.log(`flaretask v0.3.1
+      console.log(`flaretask v0.3.2
 
 Usage:
-  flaretask init [directory] [--template basic|tour] [--yes] [--no-install]
+  flaretask init [directory] [--template basic|tour] [--vendored] [--yes] [--no-install]
   flaretask dev    [--cwd <dir>] [--port <n>] [--write-env <file>] [--no-trigger] Start local server & Dashboard
   flaretask deploy [--cwd <dir>] [--env <name>] [--cap <n>] [--shared] [--dry-run]
   flaretask link   [--cwd <dir>] [--env <name>] [--project <id>] [--worker <name>] [--shared]
@@ -294,9 +316,9 @@ Usage:
 
 Manage tasks:
   flaretask trigger TASK [--input JSON] [--release ID]
-  flaretask runs list [--limit N] | runs inspect ID | runs cancel ID
+  flaretask runs list [--limit N] [--json] | runs inspect ID | runs cancel ID
   flaretask runs retry ID --yes [--input JSON] [--latest]      Start a new run, possibly repeating external effects
-  flaretask logs ID [--follow]
+  flaretask logs ID [--follow] [--json]
   flaretask secrets list | secrets set NAME --from-env VARIABLE [--pools LIST]
   flaretask agent start | agent status                         Status checks configuration and service health
   flaretask cloud doctor --name production --remote            Check your guided deployment
@@ -315,6 +337,6 @@ main().catch((err) => {
   const message = err instanceof Error ? err.message : String(err);
   const key = process.env.TASK_PLATFORM_API_KEY;
   console.error("FlareTask: " + (key ? message.replaceAll(key, "[redacted]") : message));
-  if (message.includes("fetch failed")) console.error("Check TASK_PLATFORM_API_URL and verify the control plane is running.");
+  if (message.includes("fetch failed")) console.error("Check TASK_PLATFORM_API_URL, or start the local server with npx flaretask dev.");
   process.exit(1);
 });

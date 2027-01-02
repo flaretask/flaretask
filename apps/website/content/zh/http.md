@@ -17,7 +17,7 @@ curl -fsS "$TASK_PLATFORM_API_URL/v1/releases" \
   -H "Authorization: Bearer $TASK_PLATFORM_API_KEY"
 ```
 
-- `GET /healthz` 无需鉴权，返回 `{"ok":true,"version":"0.3.1","env":"production"}`。
+- `GET /healthz` 无需鉴权，返回 `{"ok":true,"version":"0.3.2","env":"production"}`。
 - `GET /v1/releases` 用于确认密钥有效，并查看当前环境正在生效的默认版本 `defaultReleaseId`。
 
 ## 2. 凭据类型与权限范围

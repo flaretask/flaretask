@@ -186,7 +186,7 @@ export default {
 
     // 0. Health check & built-in Operations Console UI
     if (request.method === "GET" && url.pathname === "/healthz") {
-      return Response.json({ ok: true, version: "0.3.1", env: env.ENVIRONMENT });
+      return Response.json({ ok: true, version: "0.3.2", env: env.ENVIRONMENT });
     }
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/console")) {
       return new Response(renderConsoleHtml(isLocalDevelopment(url, env)), {

@@ -20,15 +20,16 @@ npm install @flaretask/sdk
 ### Option B: Put `workers/` directly inside your Next.js repo *(single repo + shared types)*
 
 Prefer keeping your website and background jobs in one Git repository?
-1. Inside your **Next.js project** (using Node.js 24 locally for the CLI), install the SDK and CLI:
+1. Inside your **Next.js project** (using Node.js 24 locally for the CLI), install the SDK, Zod and CLI:
 
 ```sh
-npm install @flaretask/sdk
+npm install @flaretask/sdk zod
 npm install --save-dev @flaretask/cli
 ```
 
-> [!TIP] Already using Zod 3 in Next.js?
-> `@flaretask/sdk` works with both **Zod 3** and **Zod 4**. Keep whatever `zod` version your Next.js app already uses—no upgrade required.
+> [!TIP] Already using Zod 3, pnpm, or seeing an `npm audit` warning?
+> - `@flaretask/sdk` works with both **Zod 3** and **Zod 4**—keep whatever `zod` version your Next.js app already uses (listing `zod` explicitly ensures pnpm and Yarn PnP resolve `import { z } from "zod"` in `workers/`).
+> - If `npm audit` flags a transitive `ws` advisory from Cloudflare’s Miniflare/Wrangler dev tools, add `"overrides": { "ws": "8.23.4" }` to your `package.json` and re-run `npm install` (avoid `npm audit fix --force`, which can downgrade `@flaretask/cli`).
 
 2. Create `workers/report.ts` at the root of your Next.js repo:
 
@@ -55,7 +56,7 @@ export const summary = schemaTask({
 npx flaretask dev --write-env .env.local
 ```
 
-This starts an embedded local scheduler + Dashboard on `http://127.0.0.1:8787`, writes your local `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` into `.env.local`, and hot-reloads `workers/` whenever you save (without accidentally triggering tasks on save).
+This starts an embedded local scheduler + Dashboard on `http://127.0.0.1:8787`, writes your local `TASK_PLATFORM_API_URL` and `TASK_PLATFORM_API_KEY` into `.env.local`, and hot-reloads `workers/` whenever you save (without accidentally triggering tasks on save). You can also run `npx flaretask runs list` or `npx flaretask logs <runId>` in another terminal—the CLI automatically detects your running dev server and `.env.local`.
 
 When you are ready to ship to Cloudflare later, deploy and export your production credentials:
 

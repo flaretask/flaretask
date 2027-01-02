@@ -45,8 +45,35 @@ await sandbox(async cwd => {
   assert.ok((await run(cwd, [cli, "--help"])).includes("flaretask v" + version + "\n"), "Update the CLI version banner")
   await run(cwd, [cli, "init", "basic", "--no-install", "--yes", "--template", "basic"])
   assert.ok(!existsSync(path.join(cwd, "basic/workers/tour.ts")))
+  assert.ok(!existsSync(path.join(cwd, "basic/packages")), "default init should install from npm without vendored packages/")
+  assert.equal(JSON.parse(await readFile(path.join(cwd, "basic/package.json"), "utf8")).name, "basic")
   assert.match(await run(cwd, [create, "basic", "--yes"], { expectFailure: true }), /already exists/)
-  await run(cwd, [create, "new project", "--yes"])
+
+  // 1. Verify default clean npm scaffold using the local packed tarballs
+  await run(cwd, [create, "npm app", "--no-install", "--yes"])
+  const npmApp = path.join(cwd, "npm app")
+  assert.ok(!existsSync(path.join(npmApp, "packages")))
+  const npmAppPkg = JSON.parse(await readFile(path.join(npmApp, "package.json"), "utf8"))
+  assert.equal(npmAppPkg.name, "npm-app")
+  const tarballPaths = tarballs.map(t => path.join(cwd, t.filename))
+  const byName = Object.fromEntries(tarballs.map(t => [t.name, "file:" + path.join(cwd, t.filename)]))
+  npmAppPkg.dependencies["@flaretask/sdk"] = byName["@flaretask/sdk"]
+  npmAppPkg.devDependencies["@flaretask/cli"] = byName["@flaretask/cli"]
+  npmAppPkg.devDependencies["@flaretask/local"] = byName["@flaretask/local"]
+  npmAppPkg.overrides = { ...(npmAppPkg.overrides ?? {}), ...byName }
+  await writeFile(path.join(npmApp, "package.json"), JSON.stringify(npmAppPkg, null, 2) + "\n")
+  await run(npmApp, ["npm", ...install, "--ignore-scripts"])
+  assert.ok(tarballPaths.length === 7)
+  await run(npmApp, ["npm", "run", "typecheck"])
+  assert.match(await run(npmApp, ["npm", "run", "scan"]), /report\.summary/)
+  assert.match(await run(npmApp, ["npm", "run", "build"]), /report\.summary/)
+  assert.match(await run(npmApp, ["npm", "run", "deploy", "--", "--dry-run"]), /No automatic schedules/)
+  assert.match(await run(npmApp, ["npm", "run", "trigger"], { expectFailure: true }), /Run npm run deploy first/)
+  assert.match(await run(npmApp, ["npm", "run", "demo"]), /"mean":"2\.50"/)
+  assert.match(await run(npmApp, ["npm", "run", "tour", "--", "--once"]), /Workflow resumed/)
+
+  // 2. Verify offline --vendored scaffold (matching Starter ZIP)
+  await run(cwd, [create, "new project", "--vendored", "--yes"])
   const app = path.join(cwd, "new project")
   assert.match(await run(app, [path.join(cwd, cli), "doctor"]), /report\.summary/)
   assert.match(await run(app, [path.join(cwd, cli), "deploy", "--dry-run"]), /No automatic schedules/)

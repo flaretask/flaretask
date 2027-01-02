@@ -18,7 +18,7 @@ Once you see **Your tasks are live**, run `npm run trigger` to see the answer. U
 
 To end a trial, stop sending work, wait for jobs to finish and back up any data you need. Run `npm run remove` in the same folder to review the target and confirm permanent deletion of this cloud deployment.
 
-For a single TypeScript job, use `npm create flaretask@latest my-job -- --template basic`. Add `--use-npm` to install `@flaretask/*` directly from npm without copying local `packages/` directories. Pass generator options after `--`. Use `--yes` to accept defaults and `--no-install` to install later. Existing directories are never overwritten.
+For a single TypeScript job, use `npm create flaretask@latest my-job -- --template basic`. New projects install `@flaretask/*` cleanly from npm by default; add `--vendored` only if you want self-contained local `packages/` directories like the offline starter ZIP. Pass generator options after `--`. Use `--yes` to accept defaults and `--no-install` to install later. Existing directories are never overwritten.
 
 If `node -v` shows a version below 22.19.0, switch to Node.js 24. With nvm, run `nvm install 24` and `nvm use 24`. For an existing 0.2.0 project, run `npm run dev` in the original folder after switching.
 

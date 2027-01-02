@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/flaretask/flaretask/actions/workflows/ci.yml"><img src="https://github.com/flaretask/flaretask/actions/workflows/ci.yml/badge.svg?branch=main" alt="Test FlareTask" /></a>
   <a href="https://www.npmjs.com/package/create-flaretask"><img src="https://img.shields.io/npm/v/create-flaretask?label=npm" alt="create-flaretask on npm" /></a>
-  <a href="https://github.com/flaretask/flaretask/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/Developer_Preview-v0.3.1-ff602c" alt="Developer Preview 0.3.1" /></a>
+  <a href="https://github.com/flaretask/flaretask/releases/tag/v0.3.2"><img src="https://img.shields.io/badge/Developer_Preview-v0.3.2-ff602c" alt="Developer Preview 0.3.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-347d65" alt="MIT license" /></a>
 </p>
 

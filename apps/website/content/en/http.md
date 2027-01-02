@@ -17,7 +17,7 @@ curl -fsS "$TASK_PLATFORM_API_URL/v1/releases" \
   -H "Authorization: Bearer $TASK_PLATFORM_API_KEY"
 ```
 
-- `GET /healthz` is public and returns `{"ok":true,"version":"0.3.1","env":"production"}`.
+- `GET /healthz` is public and returns `{"ok":true,"version":"0.3.2","env":"production"}`.
 - `GET /v1/releases` verifies your API key and shows `defaultReleaseId` for the environment bound to that key.
 
 ## 2. Credential types & permission scopes

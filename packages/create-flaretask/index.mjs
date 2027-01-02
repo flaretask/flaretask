@@ -12,10 +12,12 @@ import { unzipSync } from "fflate"
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     yes: { type: "boolean", short: "y" }, "no-install": { type: "boolean" },
-    "use-npm": { type: "boolean" },
+    "use-npm": { type: "boolean" }, vendored: { type: "boolean" },
     template: { type: "string" }, help: { type: "boolean", short: "h" },
   } })
-  if (values.help) return console.log("create-flaretask [directory] [--template tour|basic] [--use-npm] [--yes] [--no-install]")
+  if (values.help) return console.log("create-flaretask [directory] [--template tour|basic] [--vendored] [--yes] [--no-install]")
+  if (values.vendored && values["use-npm"]) throw new Error("Choose either --vendored or --use-npm, not both.")
+  const useNpm = !values.vendored
   if (positionals.length > 1) throw new Error("Provide one new directory. Use --help for options.")
   let [name] = positionals
   let template = values.template
@@ -46,14 +48,19 @@ async function main() {
   }
   const pkgMeta = JSON.parse(await readFile(new URL("./package.json", import.meta.url), "utf8"))
   const flaretaskRange = "^" + pkgMeta.version
+  const sanitizedPkgName = path.basename(dest)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-_.]+|[-_.]+$/g, "") || "flaretask-starter"
   for (const [file, data] of entries) {
-    if (values["use-npm"] && (file.startsWith("packages/") || file === "ZOD-LICENSE")) continue
+    if (useNpm && (file.startsWith("packages/") || file === "ZOD-LICENSE")) continue
     let body = data
     if (template === "basic" && file === "workers/tour.ts") continue
     if (file === "package.json") {
       const pkg = JSON.parse(Buffer.from(data).toString())
+      pkg.name = sanitizedPkgName
       if (template === "basic") delete pkg.scripts.tour
-      if (values["use-npm"]) {
+      if (useNpm) {
         delete pkg.workspaces
         pkg.dependencies["@flaretask/sdk"] = flaretaskRange
         pkg.devDependencies["@flaretask/cli"] = flaretaskRange
@@ -65,14 +72,15 @@ async function main() {
         pkg.scripts.reset = "flaretask-local reset"
       }
       body = JSON.stringify(pkg, null, 2) + "\n"
-    } else if (values["use-npm"] && file === "trigger.ts") {
+    } else if (useNpm && file === "trigger.ts") {
       body = [
-        'import { tasks } from "@flaretask/sdk"',
+        'import { runExample } from "@flaretask/cli/example"',
         'import type { summary } from "./workers/report"',
         "",
+        "// Try [4, 8] and save. The average will change from 2.50 to 6.00.",
         "const input = { rows: [2, 3] }",
-        'const result = await tasks.triggerAndWait<typeof summary>("report.summary", input)',
-        "console.log(JSON.stringify(result, null, 2))",
+        "",
+        'await runExample(client => client.trigger<typeof summary>("report.summary", input))',
         "",
       ].join("\n")
     } else if (template === "basic" && file === "README.md") {
@@ -85,7 +93,7 @@ async function main() {
     await writeFile(target, body, { flag: "wx" })
   }
   if (!values["no-install"]) {
-    console.log("Installing dependencies in " + dest)
+    console.log("Installing dependencies in " + dest + " (first run downloads the local Cloudflare runtime and may take up to a minute)...")
     const npm = process.env.npm_execpath || (process.platform === "win32"
       ? path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js") : undefined)
     const direct = npm && /npm-cli\.js$/i.test(npm) && existsSync(npm)

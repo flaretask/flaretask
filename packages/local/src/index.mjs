@@ -114,10 +114,21 @@ async function main() {
     let lastRelease
     async function launch(shouldTrigger = !skipAutoTrigger) {
       console.log(shouldTrigger ? "Running your task on this computer..." : "Updating local task release...")
-      await runScript(root, "deploy", platform)
+      const deployOut = await runScript(root, "deploy", platform)
       // A local default lets users launch and rerun from the Dashboard.
       // Target the server we started, never an origin from a file or the shell.
-      const release = JSON.parse(await readFile(path.join(dir, "local-release.json"), "utf8"))
+      let release
+      try {
+        release = JSON.parse(await readFile(path.join(dir, "local-release.json"), "utf8"))
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err
+        const parsed = (() => { try { return JSON.parse(deployOut.trim()) } catch { return null } })()
+        if (parsed && typeof parsed.releaseId === "string" && /^rel_[a-z0-9]+$/i.test(parsed.releaseId)) {
+          release = { apiUrl: platform.origin, releaseId: parsed.releaseId }
+        } else {
+          throw err
+        }
+      }
       if (release.apiUrl !== platform.origin || !/^rel_[a-z0-9]+$/i.test(release.releaseId)) {
         throw new Error("Expected a release from this local session.")
       }
@@ -179,7 +190,10 @@ async function main() {
     if (!onceOnly) {
       if (watching) {
         console.log("Edit workers/report.ts or trigger.ts and save to run again. Ctrl+C stops this session.")
-        if (existsSync("packages/cli/dist/cloud/cloud-deploy.mjs")) console.log("After stopping, run npm run deploy to put your tasks on Cloudflare.")
+        if (existsSync("packages/cli/dist/cloud/cloud-deploy.mjs") ||
+            existsSync("node_modules/@flaretask/cli/dist/cloud/cloud-deploy.mjs")) {
+          console.log("After stopping, run npm run deploy to put your tasks on Cloudflare.")
+        }
       }
       else console.log("Dashboard is live. Press Ctrl+C to stop.")
       await stopped
